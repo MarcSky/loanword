@@ -12,6 +12,7 @@ import * as level from './level.mjs';
 import { alphabetRecord, offerAlphabet } from './alphabet.mjs';
 import {
   askFull,
+  build,
   buildBeforeServing,
   buildInBackground,
   dropQueued,
@@ -20,6 +21,7 @@ import {
   queuePreview,
   queueSizes,
 } from './build.mjs';
+import { flag } from './cli.mjs';
 import * as filing from './reclassify.mjs';
 import { conceptsInto, copiedInto, planClone, selectForClone, sourcePair, suggestStarter } from './clone.mjs';
 import * as db from './db.mjs';
@@ -28,10 +30,13 @@ import { languages as dictionaries } from './i18n.mjs';
 import { keepIpa } from './lexis.mjs';
 import { isRtl } from './languages.mjs';
 import { MAX_CHARS, MAX_IDS, RANGES, SESSION_LENGTHS, textIn } from './limits.mjs';
-import { ensureMigrated } from './migrate.mjs';
-import { candidates as peekCandidates } from './peek.mjs';
+import { ensureMigrated, migrate } from './migrate.mjs';
+import { readFeedback, writingBrief } from './orthography.mjs';
+import { candidates as peekCandidates, pickPeek, renderPeek } from './peek.mjs';
 import { clozeOf, planSession } from './session.mjs';
 import * as speech from './speech.mjs';
+import { tidy } from './tidy.mjs';
+import { repair } from './vet.mjs';
 import {
   CATEGORIES,
   enabledCategories,
@@ -78,15 +83,7 @@ const MAX_BODY_BYTES = 64 * 1024;
 const ACTIVITY_DAYS = 84;
 
 const scheduler = fsrs(generatorParameters({ enable_fuzz: true }));
-const RATINGS = { 1: Rating.Again, 2: Rating.Hard, 3: Rating.Good, 4: Rating.Easy };
-
-export const JUNK_REASONS = {
-  'not-useful': { retire: true },
-  'already-known': { retire: true },
-  'too-rare': { retire: true },
-  'wrong-translation': { retire: false, rewrite: true },
-  duplicate: { retire: true },
-};
+const GRADES = [1, 2, 3, 4];
 
 if (!db.sqliteAvailable()) {
   console.error(
@@ -141,21 +138,6 @@ function stats(cfg = config(), loaded = deck(new Date(), cfg)) {
   const { id, state, cards, due } = loaded;
   const seen = cards.filter((card) => state.has(card.id));
 
-  const counts = new Map(
-    db
-      .all(
-        'SELECT day, COUNT(*) AS n FROM reviews WHERE deck_id = ? AND day >= ? GROUP BY day',
-        id,
-        analytics.shiftDay(-(ACTIVITY_DAYS - 1)),
-      )
-      .map((row) => [row.day, row.n]),
-  );
-  const activity = [];
-  for (let i = ACTIVITY_DAYS - 1; i >= 0; i--) {
-    const date = analytics.shiftDay(-i);
-    activity.push({ date, reviews: counts.get(date) || 0 });
-  }
-
   const streak = analytics.weeklyStreak(id, cfg.weeklyGoal);
 
   return {
@@ -171,7 +153,9 @@ function stats(cfg = config(), loaded = deck(new Date(), cfg)) {
     mastery: cards.length
       ? cards.reduce((sum, card) => sum + masteryOf(state.get(card.id)), 0) / cards.length
       : 0,
-    activity,
+    activity: analytics
+      .reviewsPerDay(id, ACTIVITY_DAYS)
+      .map(({ day, value }) => ({ date: day, reviews: value })),
     categories: bucketStats(enabledCategories(cfg), cards, state, (card) => card.category),
     levels: bucketStats(CEFR_LEVELS, cards, state, (card) => card.cefr),
     hardest: seen
@@ -194,8 +178,8 @@ function intervals(id, now = new Date()) {
   const previous = stored ? reviveCard(stored) : createEmptyCard(now);
   const preview = scheduler.repeat(previous, now);
   const out = {};
-  for (const rating of [1, 2, 3, 4]) {
-    const next = preview[RATINGS[rating]]?.card;
+  for (const rating of GRADES) {
+    const next = preview[rating]?.card;
     out[rating] = next ? { due: next.due, days: next.scheduled_days } : null;
   }
   return out;
@@ -245,6 +229,15 @@ function grade(id, rating, { mode = 'flashcards', ms = 0, sessionId = null, deck
   return { ok: true, due: card.due, stability: card.stability, mastery: masteryOf(card), learned: isLearned(card) };
 }
 
+const cardsByFront = (deckId) =>
+  new Map(db.cardsOfDeck(deckId).map((card) => [card.front.toLowerCase(), card]));
+
+function creditOnce(card, mode, deckId) {
+  if (!db.stateOfCard(card.id) || db.reviewedTodayWithMode(card.id, mode)) return false;
+  grade(card.id, Rating.Good, { mode, deckId });
+  return true;
+}
+
 function ingestWild(cfg = config()) {
   let counted = 0;
   for (const target of activeTargets(cfg)) {
@@ -254,21 +247,16 @@ function ingestWild(cfg = config()) {
     writeFileSync(file, '');
     const deckId = db.deckIdIfAny(cfg.native, target);
     if (deckId === null) continue;
-    const byFront = new Map(db.cardsOfDeck(deckId).map((card) => [card.front.toLowerCase(), card]));
+    const byFront = cardsByFront(deckId);
     for (const row of rows) {
       const card = byFront.get(String(row.front || '').toLowerCase());
-      if (!card) continue;
-      if (!db.stateOfCard(card.id)) continue;
-      if (db.reviewedTodayWithMode(card.id, 'wild')) continue;
-      grade(card.id, Rating.Good, { mode: 'wild', deckId });
-      counted++;
+      if (card && creditOnce(card, 'wild', deckId)) counted += 1;
     }
   }
   if (counted) log(`wild reviews counted: ${counted}`);
-  return counted;
 }
 
-function rewriteRecord(card, cfg, wrong = '') {
+function rewriteRecord(card, cfg) {
   return {
     ts: new Date().toISOString(),
     project: card.project || '',
@@ -282,7 +270,7 @@ function rewriteRecord(card, cfg, wrong = '') {
     type: card.type || 'phrase',
     starred: !!card.starred,
     origin: card.id,
-    wrong: wrong || card.front,
+    wrong: card.front,
   };
 }
 
@@ -295,8 +283,7 @@ function notWorthTapping(cfg) {
 
 function deckFronts(cfg) {
   const deckId = db.deckIdIfAny(cfg.native, cfg.target);
-  if (deckId === null) return new Set();
-  return new Set(db.cardsOfDeck(deckId).map((card) => String(card.front || '').toLowerCase()));
+  return deckId === null ? [] : cardsByFront(deckId).keys();
 }
 
 function pickRecords(words, example, cfg) {
@@ -323,142 +310,93 @@ function pickRecords(words, example, cfg) {
   return records;
 }
 
-function remove(id, reason) {
-  const cfg = config();
-  const deckId = currentDeck(cfg);
+function deleteCard(id, reason, cfg) {
   const card = db.cardById(id);
-  const rule = JUNK_REASONS[reason] || { retire: true };
+  const rewrite = reason === 'wrong-translation';
 
   db.tx(() => {
-    db.junkCard(id, deckId, reason, card?.front || '');
-    if (card && rule.retire) db.retire(card.front);
+    db.junkCard(id, currentDeck(cfg), reason, card.front);
+    if (!rewrite) db.retire(card.front);
   });
 
-  if (card && rule.retire) {
-    const known = knownWords(cfg.target);
-    for (const word of cardWords(card)) known.add(word);
-    saveKnownWords(cfg.target, known);
-  }
-
-  let queued = false;
-  if (card && rule.rewrite) {
-    appendJsonl(queueFile(cfg.target), [rewriteRecord(card, cfg)]);
-    queued = true;
-  }
+  if (rewrite) appendJsonl(queueFile(cfg.target), [rewriteRecord(card, cfg)]);
+  else saveKnownWords(cfg.target, [...knownWords(cfg.target), ...cardWords(card)]);
 
   log(`card deleted id=${id} reason=${reason || 'unspecified'}`);
-  return { ok: true, front: card?.front, id, rewrite: queued, reason };
+  return { ok: true, front: card.front, id, rewrite, reason };
 }
 
 const argv = process.argv.slice(2);
-const flag = (name, fallback) => {
-  const hit = argv.find((arg) => arg.startsWith(`--${name}=`));
-  return hit === undefined ? fallback : hit.slice(name.length + 3);
+const printJson = (value) => console.log(JSON.stringify(value, null, 2));
+
+const COMMANDS = {
+  '--where': () =>
+    console.log(
+      `plugin  ${PLUGIN_ROOT}\ndeck    ${DATA}\ndb      ${db.DB_FILE}\ndecks   ${decksOnDisk().join(', ') || 'none'}`,
+    ),
+  '--stats': () => printJson(stats()),
+  migrate: () => printJson(migrate({ dryRun: argv.includes('--dry-run') })),
+  tidy: () => printJson(tidy({ remove: argv.includes('--remove') })),
+  vet: async () => printJson(await repair({ apply: argv.includes('--apply') })),
+  peek: () => {
+    const cfg = config();
+    const card = pickPeek(readJsonl(peekFile(cfg.target)), flag('pick') ?? cfg.peekPick);
+    console.log(card ? renderPeek(card, cfg) : 'Nothing to show yet — build some cards first.');
+  },
+  speech: () => {
+    const lang = flag('lang') ?? config().target;
+    const command = speech.piperCommand(lang);
+    console.log(`provider for ${lang}: ${speech.providerFor(lang) || 'none'}`);
+    console.log(
+      command
+        ? `Piper has a voice for ${lang}. Run this once, by hand:\n\n${command}\n`
+        : `Piper has no packaged voice for ${lang} — install eSpeak NG for a robotic but working one.`,
+    );
+  },
+  clone: () => {
+    const list = (name) => (flag(name) || '').split(',').filter(Boolean);
+    try {
+      printJson(
+        planClone({ from: flag('from') || '', to: flag('to') || '', categories: list('category'), levels: list('level') }),
+      );
+    } catch (error) {
+      console.error(error.message);
+      process.exitCode = 1;
+    }
+  },
+  build: async () => {
+    const result = await build({
+      target: flag('target') || '',
+      onBatch: (n, total, code) => console.log(`Reading batch ${n} of ${total} for ${code}…`),
+    });
+    console.log(
+      result.skipped ||
+        (result.batches
+          ? `${result.added} card(s) added from ${result.queueCleared} captured record(s).`
+          : 'Nothing captured yet — work a while and come back.'),
+    );
+    for (const failure of result.failures) console.error(`${failure.target}: ${failure.error}`);
+  },
+  stop: async () => {
+    const reply = await fetch(`http://127.0.0.1:${PORT}/stop`, { method: 'POST' }).catch(() => null);
+    console.log(
+      reply?.ok
+        ? `Loanword review stopped; port ${PORT} released.`
+        : `Nothing to stop — no trainer answering on port ${PORT}.`,
+    );
+  },
 };
 
-if (argv.includes('--where')) {
-  console.log(
-    `plugin  ${PLUGIN_ROOT}\ndeck    ${DATA}\ndb      ${db.DB_FILE}\ndecks   ${decksOnDisk().join(', ') || 'none'}`,
-  );
-  process.exit(0);
-}
-
-if (argv.includes('--stats')) {
-  console.log(JSON.stringify(stats(), null, 2));
-  process.exit(0);
-}
-
-if (argv[0] === 'migrate') {
-  const { migrate } = await import('./migrate.mjs');
-  console.log(JSON.stringify(migrate({ dryRun: argv.includes('--dry-run') }), null, 2));
-  process.exit(0);
-}
-
-if (argv[0] === 'tidy') {
-  const { tidy } = await import('./tidy.mjs');
-  console.log(JSON.stringify(tidy({ remove: argv.includes('--remove') }), null, 2));
-  process.exit(0);
-}
-
-if (argv[0] === 'vet') {
-  const { repair } = await import('./vet.mjs');
-  console.log(JSON.stringify(await repair({ apply: argv.includes('--apply') }), null, 2));
+const command = ['--where', '--stats'].find((name) => argv.includes(name)) ?? argv[0];
+if (Object.hasOwn(COMMANDS, command ?? '')) {
+  await COMMANDS[command]();
   db.close();
-  process.exit(0);
+  process.exit();
 }
 
-if (argv[0] === 'peek') {
-  const { peekFile: peekPath, readJsonl: rows } = await import('./store.mjs');
-  const { pickPeek, renderPeek } = await import('./peek.mjs');
-  const cfg = config();
-  const card = pickPeek(rows(peekPath(cfg.target)), flag('pick', undefined) ?? cfg.peekPick);
-  console.log(card ? renderPeek(card, cfg) : 'Nothing to show yet — build some cards first.');
-  process.exit(0);
-}
+const IDLE_MS = Math.max(0, Number(flag('idle') ?? process.env.LOANWORD_IDLE_MINUTES ?? 30) * 60_000);
 
-if (argv[0] === 'speech') {
-  const lang = flag('lang', config().target);
-  const command = speech.piperCommand(lang);
-  console.log(`provider for ${lang}: ${speech.providerFor(lang) || 'none'}`);
-  console.log(
-    command
-      ? `Piper has a voice for ${lang}. Run this once, by hand:\n\n${command}\n`
-      : `Piper has no packaged voice for ${lang} — install eSpeak NG for a robotic but working one.`,
-  );
-  process.exit(0);
-}
-
-if (argv[0] === 'clone') {
-  const list = (name) => flag(name, '').split(',').filter(Boolean);
-  try {
-    console.log(
-      JSON.stringify(
-        planClone({
-          from: flag('from', ''),
-          to: flag('to', ''),
-          categories: list('category'),
-          levels: list('level'),
-        }),
-        null,
-        2,
-      ),
-    );
-  } catch (error) {
-    console.error(error.message);
-    process.exit(1);
-  }
-  process.exit(0);
-}
-
-const IDLE_MS = Math.max(0, Number(flag('idle', process.env.LOANWORD_IDLE_MINUTES ?? 30)) * 60_000);
-
-if (argv[0] === 'build') {
-  const { build } = await import('./build.mjs');
-  const result = await build({
-    target: flag('target', ''),
-    onBatch: (n, total, code) => console.log(`Reading batch ${n} of ${total} for ${code}…`),
-  });
-  console.log(
-    result.skipped ||
-      (result.batches
-        ? `${result.added} card(s) added from ${result.queueCleared} captured record(s).`
-        : 'Nothing captured yet — work a while and come back.'),
-  );
-  for (const failure of result.failures) console.error(`${failure.target}: ${failure.error}`);
-  process.exit(0);
-}
-
-if (argv[0] === 'stop') {
-  const reply = await fetch(`http://127.0.0.1:${PORT}/stop`, { method: 'POST' }).catch(() => null);
-  console.log(
-    reply?.ok
-      ? `Loanword review stopped; port ${PORT} released.`
-      : `Nothing to stop — no trainer answering on port ${PORT}.`,
-  );
-  process.exit(0);
-}
-
-const LAN = flag('host', '') === 'lan';
+const LAN = flag('host') === 'lan';
 const HOST = LAN ? '0.0.0.0' : '127.0.0.1';
 const TOKEN = LAN ? randomBytes(16).toString('hex') : '';
 
@@ -513,18 +451,10 @@ function readBody(req) {
   });
 }
 
-async function payloadOf(req, res) {
+async function payloadOf(req) {
   const payload = await readBody(req);
-  if (payload === TOO_LARGE) {
-    json(res, { error: `body above ${MAX_BODY_BYTES} bytes` }, 413);
-    req.destroy();
-    return null;
-  }
-  if (!payload) {
-    json(res, { error: 'invalid body' }, 400);
-    return null;
-  }
-  return payload;
+  if (payload === TOO_LARGE) refuse(413, `body above ${MAX_BODY_BYTES} bytes`);
+  return payload || refuse(400, 'invalid body');
 }
 
 const send = (res, code, type, payload) => {
@@ -533,8 +463,6 @@ const send = (res, code, type, payload) => {
 };
 const json = (res, value, code = 200) =>
   send(res, code, 'application/json; charset=utf-8', JSON.stringify(value));
-
-const knownId = (id) => typeof id === 'string' && /^[0-9a-f]{10}$/.test(id) && db.cardExists(id);
 
 const UI_ROOT = resolve(join(PLUGIN_ROOT, 'ui'));
 
@@ -648,623 +576,512 @@ function keepAlive() {
   idleTimer.unref();
 }
 
-const PRODUCE_BRIEF = (cfg, words) =>
-  [
-    `You are a patient language teacher. The learner writes ${cfg.native} and is learning ${cfg.target}.`,
-    `They were asked to write one sentence in ${cfg.target} using at least two of: ${words.join(', ')}.`,
-    'Reply with STRICTLY one JSON object and nothing else:',
-    '{"line":"one short encouraging sentence of feedback, naming the single most useful fix","used":["the words from the list they actually used"]}',
-    'Never quote the whole sentence back. Never store it. At most 160 characters in "line".',
-  ].join('\n');
+class Refusal extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const refuse = (status, message) => {
+  throw new Refusal(status, message);
+};
+
+const looksLikeId = (id) => typeof id === 'string' && /^[0-9a-f]{10}$/.test(id);
+const knownId = (id) => looksLikeId(id) && db.cardExists(id);
+const requireCard = (id) => (knownId(id) ? id : refuse(404, 'unknown card id'));
+
+const listOf = (value) => (Array.isArray(value) ? value : []);
+
+function queueAndBuild(target, records) {
+  appendJsonl(queueFile(target), records);
+  buildInBackground();
+}
+
+function trainerState({ cfg }) {
+  ingestWild(cfg);
+  const now = new Date();
+  const loaded = deck(now, cfg);
+  const { id, state, cards, due } = loaded;
+  const dueIds = new Set(due.map((card) => card.id));
+  const builds = queueSizes(cfg);
+  const pair = { native: cfg.native, target: cfg.target, cards };
+  return {
+    config: publicConfig(cfg),
+    categories: enabledCategories(cfg),
+    levels: CEFR_LEVELS,
+    pairs: db.deckPairsWithCounts(),
+    uiLanguages: dictionaries(),
+    ability: { ...level.estimate(db.abilityOf(id)), floor: cfg.level },
+    targets: builds,
+    filing: filing.readProgress(),
+    queued: builds.reduce((sum, row) => sum + row.queued, 0),
+    building: builds.some((row) => row.building),
+    speech: speech.status(activeTargets(cfg)),
+    peekMatches: peekCandidates(readJsonl(peekFile(cfg.target)), cfg.peekPick).length,
+    alphabet: offerAlphabet(pair),
+    starter: suggestStarter(pair),
+    stats: stats(cfg, loaded),
+    usage: usageWindows(),
+    cards: cards.map((card) => {
+      const entry = state.get(card.id);
+      return {
+        ...card,
+        isNew: !entry,
+        isDue: dueIds.has(card.id),
+        due: entry?.due ?? null,
+        reps: entry?.reps ?? 0,
+        lapses: entry?.lapses ?? 0,
+        leech: !!entry && entry.lapses >= db.LEECH_LAPSES,
+        stability: entry?.stability ?? 0,
+        retrievability: analytics.retrievabilityOf(entry, now),
+        mastery: masteryOf(entry),
+      };
+    }),
+  };
+}
+
+function interfaceStrings({ cfg }) {
+  const asked = cfg.uiLang || cfg.native;
+  const file = resolve(join(UI_ROOT, 'i18n', `${asked}.json`));
+  const strings = file.startsWith(UI_ROOT + sep) ? readJson(file, null) : null;
+  const known = !!strings && typeof strings === 'object' && !Array.isArray(strings);
+  const lang = known ? asked : 'en';
+  const direction = (code) => (isRtl(code) ? 'rtl' : 'ltr');
+  return {
+    lang,
+    dir: direction(lang),
+    native: cfg.native,
+    target: cfg.target,
+    targetDir: direction(cfg.target),
+    nativeDir: direction(cfg.native),
+    strings: known ? strings : {},
+  };
+}
+
+function changeSettings({ payload }) {
+  let saved;
+  try {
+    saved = saveSettings(payload);
+  } catch (error) {
+    if (!(error instanceof SamePairError)) throw error;
+    refuse(400, 'the language you write in cannot also be a deck you learn');
+  }
+  adoptQueue(saved.target);
+  const refiled = payload.categories ? db.refileToFallback(enabledCategories(saved)) : 0;
+  if (refiled) log(`categories narrowed, ${refiled} card(s) moved to everyday`);
+  return { ...publicConfig(saved), refiled };
+}
+
+function rebuildCategories({ cfg }) {
+  const deckId = db.deckIdIfAny(cfg.native, cfg.target);
+  const cards = deckId === null ? 0 : db.countCards(deckId);
+  if (!cards) refuse(409, 'nothing in this deck to file');
+  const started = filing.rebuildInBackground();
+  return { ok: true, started, cards, filing: filing.readProgress() };
+}
+
+function clonePreview({ url, cfg }) {
+  const from = url.searchParams.get('from') || '';
+  const to = url.searchParams.get('to') || cfg.target;
+  const source = db.deckIdIfAny(cfg.native, from);
+  if (source === null) refuse(404, 'no such deck');
+  const skip = copiedInto(cfg.native, to);
+  const { category: categories, cefr: levels } = filterOf(url);
+  const wanted = selectForClone(db.cardsOfDeck(source), { categories, levels, skip, native: cfg.native });
+  return { from, to, count: wanted.length, already: skip.size };
+}
+
+function cloneSources({ url, cfg }) {
+  const to = url.searchParams.get('to') || cfg.target;
+  const skip = copiedInto(cfg.native, to);
+  const concepts = conceptsInto(cfg.native, to);
+  const sources = db
+    .deckPairsWithCounts()
+    .filter(({ native, target, total }) => total > 0 && !(native === cfg.native && target === to))
+    .map(({ native, target, total }) => {
+      const sameNative = native === cfg.native;
+      return {
+        code: target,
+        deck: `${native}>${target}`,
+        native,
+        translated: !sameNative,
+        total,
+        fresh: selectForClone(db.cardsOfDeck(db.deckIdIfAny(native, target)), {
+          skip,
+          concepts: sameNative ? concepts : new Set(),
+          native,
+        }).length,
+      };
+    });
+  return { to, native: cfg.native, sources };
+}
+
+function cloneDecks({ payload, cfg }) {
+  const to = String(payload.to || '');
+  const asked = Array.isArray(payload.sources) ? payload.sources : [payload.from];
+  const from = [...new Set(asked.map((code) => String(code || '').toLowerCase()).filter(Boolean))];
+  if (!from.length) refuse(400, 'a clone needs a source deck');
+  for (const code of from) {
+    const { native, target } = sourcePair(code, cfg.native);
+    if (native === cfg.native && target === to) refuse(400, 'a deck cannot be cloned onto itself');
+    if (db.deckIdIfAny(native, target) === null) refuse(400, `no ${native}>${target} deck to copy from`);
+  }
+  try {
+    const categories = listOf(payload.categories);
+    const levels = listOf(payload.levels);
+    const plans = from.map((code) => planClone({ from: code, to, categories, levels }));
+    const saved = saveSettings({ target: to });
+    buildInBackground();
+    return {
+      ...plans[plans.length - 1],
+      from,
+      queued: plans.reduce((sum, plan) => sum + plan.queued, 0),
+      config: publicConfig(saved),
+    };
+  } catch (error) {
+    return refuse(400, error.message);
+  }
+}
+
+function queueAlphabet({ cfg }) {
+  const record = alphabetRecord(cfg.native, cfg.target);
+  if (!record) refuse(404, 'no alphabet for that language');
+  queueAndBuild(cfg.target, [record]);
+  return { ok: true, letters: record.letters.length, target: cfg.target };
+}
+
+function gradeCard({ payload, cfg }) {
+  const rating = Number(payload.rating);
+  if (!GRADES.includes(rating)) refuse(400, 'rating must be 1..4');
+  const result = grade(requireCard(payload.id), rating, {
+    mode: typeof payload.mode === 'string' ? payload.mode.slice(0, 20) : 'flashcards',
+    ms: Number(payload.ms) || 0,
+    sessionId: Number.isFinite(payload.sessionId) ? payload.sessionId : null,
+  });
+  writeSnapshots(cfg.native, cfg.target);
+  return result;
+}
+
+function removeDeck({ payload, cfg }) {
+  const native = String(payload.native || '').toLowerCase();
+  const target = String(payload.target || '').toLowerCase();
+  const deckId = db.deckIdIfAny(native, target);
+  if (deckId === null) refuse(404, 'no such deck');
+
+  const removed = db.deleteDeck(deckId);
+  const left = db.deckPairsWithCounts().filter((pair) => pair.total > 0);
+  const patch = {};
+  if (!left.some((pair) => pair.target === target)) {
+    patch.targets = (cfg.targets || []).filter((code) => code !== target);
+    patch.paused = (cfg.paused || []).filter((code) => code !== target);
+    forgetTarget(target);
+  }
+  if (cfg.native === native && cfg.target === target && left.length) {
+    patch.native = left[0].native;
+    patch.target = left[0].target;
+  }
+  const saved = Object.keys(patch).length ? saveSettings(patch) : cfg;
+  log(`deck deleted ${JSON.stringify({ native, target, removed })}`);
+  return { ok: true, removed, native, target, config: publicConfig(saved) };
+}
+
+function duplicateMeanings({ cfg }) {
+  const groups = db.conceptsShared(currentDeck(cfg)).map(({ concept, meaning, cards }) => ({
+    concept,
+    meaning,
+    cards: cards.map(({ id, front, back, example, reading, cefr, category, created_at, starred }, index) => ({
+      id,
+      repeat: cards.slice(0, index).some((earlier) => sameWord(earlier.front, front, cfg.target)),
+      front,
+      back,
+      example,
+      reading,
+      cefr,
+      category,
+      created_at,
+      isFavorite: starred,
+    })),
+  }));
+  return { native: cfg.native, target: cfg.target, groups };
+}
+
+function queueWords({ payload, cfg }) {
+  const records = pickRecords(payload.words, payload.example, cfg);
+  if (!records.length) refuse(400, 'no words to build');
+  queueAndBuild(cfg.target, records);
+  return { ok: true, queued: records.length, target: cfg.target };
+}
+
+function requestRewrite({ payload, cfg }) {
+  const card = db.cardById(requireCard(payload.id));
+  queueAndBuild(cfg.target, [rewriteRecord(card, cfg)]);
+  return { ok: true, id: card.id };
+}
+
+function restoreCard({ payload }) {
+  if (!looksLikeId(payload.id)) refuse(404, 'unknown card id');
+  db.restoreCard(payload.id);
+  return { ok: true, card: db.cardById(payload.id) };
+}
+
+function editCard({ payload, cfg }) {
+  const id = requireCard(payload.id);
+  const patch = {};
+  for (const key of ['front', 'back', 'example', 'note', 'reading', 'form']) {
+    if (typeof payload[key] === 'string') patch[key] = textIn(payload[key], MAX_CHARS.field);
+  }
+  if (typeof payload.ipa === 'string') patch.ipa = keepIpa({ ipa: textIn(payload.ipa, MAX_CHARS.ipa) });
+  if (payload.category !== undefined) patch.category = normalizeCategory(payload.category);
+  if (payload.cefr !== undefined) patch.cefr = normalizeCefr(payload.cefr);
+  if (payload.topic !== undefined) patch.topic = normalizeTopic(payload.topic);
+  if (patch.front === '' || patch.back === '') refuse(400, 'front and back cannot be empty');
+  db.updateCard(id, patch);
+  writeSnapshots(cfg.native, cfg.target, { force: true });
+  return { ok: true, card: db.cardById(id) };
+}
+
+function renameChapter({ payload, cfg }) {
+  const category = String(payload.category || '');
+  const to = normalizeTopic(payload.to);
+  if (!CATEGORIES.includes(category)) refuse(400, 'unknown category');
+  if (!to) refuse(400, 'a chapter needs a name');
+  const moved = db.renameTopic(currentDeck(cfg), category, normalizeTopic(payload.from), to);
+  return { ok: true, moved, topic: to };
+}
+
+function startSession({ payload, cfg }) {
+  const now = new Date();
+  const { id: deckId, state, cards, due } = deck(now, cfg);
+  const category = CATEGORIES.includes(payload.category) ? payload.category : '';
+  const cefr = CEFR_LEVELS.includes(payload.level) ? payload.level : '';
+  const minutes = SESSION_LENGTHS.includes(Number(payload.minutes)) ? Number(payload.minutes) : cfg.sessionMinutes;
+  const wantedTopic = normalizeTopic(payload.topic);
+  const topic = wantedTopic && cards.some((card) => card.topic === wantedTopic) ? wantedTopic : '';
+  const exclude = new Set(listOf(payload.exclude).filter(knownId));
+  const include = new Set(listOf(payload.include).slice(0, MAX_IDS).filter(knownId));
+
+  const inScope = (card) =>
+    !exclude.has(card.id) &&
+    (!category || card.category === category) &&
+    (!cefr || card.cefr === cefr) &&
+    (!topic || card.topic === topic) &&
+    (!include.size || include.has(card.id));
+
+  const hasDistractors = cards.length >= 4;
+  const plannable = (card) => {
+    const entry = state.get(card.id);
+    return {
+      id: card.id,
+      category: card.category,
+      example: card.example,
+      front: card.front,
+      type: card.type,
+      seen: !!entry,
+      reps: entry?.reps ?? 0,
+      stability: entry?.stability ?? 0,
+      retrievability: analytics.retrievabilityOf(entry, now),
+      hasDistractors,
+    };
+  };
+
+  const plan = planSession({
+    due: due.filter(inScope).map(plannable),
+    fresh: cards.filter((card) => !state.has(card.id) && inScope(card)).map(plannable),
+    minutes,
+    newLimit: Math.max(0, cfg.dailyLimit - db.newCardsToday(deckId)),
+    exercises: cfg.exercises,
+  });
+  if (!plan.steps.length) refuse(409, 'nothing is due in that group');
+
+  const sessionId = db.openSession(deckId, minutes, plan.steps.length);
+  return { sessionId, ...plan, category, level: cefr, topic };
+}
+
+function endSession({ payload, cfg }) {
+  const id = Number(payload.id);
+  if (!Number.isFinite(id)) refuse(400, 'unknown session');
+  const totals = db.closeSession(id);
+  if (!totals) refuse(404, 'unknown session');
+  const { learned, toughest, words } = db.sessionHighlights(id);
+  writeSnapshots(cfg.native, cfg.target, { force: true });
+  return {
+    ...totals,
+    accuracy: totals.reviewed ? totals.correct / totals.reviewed : 0,
+    learned,
+    toughest,
+    words,
+    produce: cfg.produce !== false && words.length >= 2 && (totals.reviewed || 0) >= 2,
+  };
+}
+
+async function checkSentence({ payload, cfg }) {
+  if (cfg.produce === false) refuse(409, 'production practice is switched off');
+  const sentence = textIn(payload.sentence, MAX_CHARS.sentence).normalize('NFC');
+  const words = listOf(payload.words)
+    .map((word) => textIn(word, MAX_CHARS.context))
+    .filter(Boolean)
+    .slice(0, 8);
+  if (!sentence || words.length < 2) refuse(400, 'write one sentence using two of them');
+
+  let feedback;
+  try {
+    const effort = effortFor('sentence');
+    const answer = await askFull(`The learner wrote:\n${sentence}\n`, () => {}, {
+      system: writingBrief(cfg, words),
+      effort,
+    });
+    recordUsage({ kind: 'sentence', model: modelFor(cfg), effort, target: cfg.target, records: 1, cards: 0, ...answer.usage });
+    feedback = readFeedback(answer.text, sentence, cfg.target);
+  } catch (error) {
+    refuse(502, error.message);
+  }
+
+  const deckId = currentDeck(cfg);
+  const byFront = cardsByFront(deckId);
+  const used = [...new Set(feedback.used.map((word) => byFront.get(word.toLowerCase())))].filter(
+    (card) => card && db.stateOfCard(card.id),
+  );
+  for (const card of used) creditOnce(card, 'produce', deckId);
+  return { ...feedback, sentence, used: used.map((card) => card.front) };
+}
+
+const asCsv = (res, filename, csv) => {
+  res.setHeader('content-disposition', `attachment; filename="${filename}"`);
+  return send(res, 200, 'text/csv; charset=utf-8', csv);
+};
+
+function exportCards({ url, cfg, res }) {
+  const wanted = new Set(
+    (url.searchParams.get('decks') || '')
+      .split(',')
+      .map((pair) => pair.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const cards =
+    url.searchParams.get('deck') === 'current'
+      ? db.cardsOfDeck(currentDeck(cfg))
+      : loadCards().filter((card) => !wanted.size || wanted.has(`${card.native}>${card.target}`));
+  const csv = toCsv(cards, cfg);
+  writeCsv(csv);
+  asCsv(res, 'loanword.csv', csv);
+}
+
+const homePage = ({ res }) =>
+  send(res, 200, CONTENT_TYPES['.html'], readFileSync(join(UI_ROOT, 'index.html')));
+
+const ROUTES = {
+  'GET /': homePage,
+  'GET /index.html': homePage,
+  'POST /stop': () => {
+    setTimeout(() => quit('asked to stop'), 50);
+    return { ok: true };
+  },
+
+  'GET /state': trainerState,
+  'GET /stats': ({ cfg }) => stats(cfg),
+  'GET /due': ({ cfg }) => {
+    const { state, due } = deck(new Date(), cfg);
+    return {
+      config: { native: cfg.native, target: cfg.target, limit: cfg.dailyLimit },
+      cards: due.map((card) => ({ ...card, isNew: !state.has(card.id) })),
+    };
+  },
+  'GET /settings': ({ cfg }) => publicConfig(cfg),
+  'POST /settings': changeSettings,
+  'GET /i18n': interfaceStrings,
+
+  'POST /build': () => ({ ok: true, started: buildInBackground(), targets: queueSizes() }),
+  'GET /build/status': () => ({ targets: queueSizes(), filing: filing.readProgress() }),
+  'GET /queue': () => ({ profiles: queuePreview() }),
+  'POST /queue/drop': ({ payload }) => {
+    const { dropped, stopped } = dropQueued(Array.isArray(payload.keys) ? payload.keys : [payload.key]);
+    return { ok: true, dropped, stopped, profiles: queuePreview() };
+  },
+  'POST /categories/rebuild': rebuildCategories,
+
+  'GET /speech/status': ({ cfg }) => speech.status(activeTargets(cfg)),
+  'GET /speech': async ({ url, cfg, res }) => {
+    const lang = url.searchParams.get('lang') || cfg.target;
+    const rendered = await speech.render(url.searchParams.get('text') || '', lang);
+    if (!rendered) refuse(404, 'no offline voice for that language');
+    send(res, 200, 'audio/wav', readFileSync(rendered.file));
+  },
+
+  'GET /clone/preview': clonePreview,
+  'GET /clone/sources': cloneSources,
+  'POST /clone': cloneDecks,
+  'POST /alphabet': queueAlphabet,
+  'POST /deck/delete': removeDeck,
+  'GET /duplicates': duplicateMeanings,
+
+  'GET /intervals': ({ url }) => intervals(requireCard(url.searchParams.get('id'))),
+  'GET /cloze': ({ url }) =>
+    clozeOf(db.cardById(requireCard(url.searchParams.get('id')))) || { error: 'no cloze for this card' },
+  'POST /grade': gradeCard,
+  'POST /favorite': ({ payload }) => {
+    const on = payload.on !== false;
+    db.setStar(requireCard(payload.id), on);
+    return { ok: true, favorite: on };
+  },
+  'POST /known': ({ payload }) => {
+    const on = payload.on !== false;
+    db.setKnown(requireCard(payload.id), on);
+    return { ok: true, known: on };
+  },
+  'POST /card': editCard,
+  'POST /delete': ({ payload, cfg }) =>
+    deleteCard(requireCard(payload.id), textIn(payload.reason, MAX_CHARS.reason), cfg),
+  'POST /restore': restoreCard,
+  'POST /rewrite': requestRewrite,
+  'POST /topic/rename': renameChapter,
+  'GET /stopwords': ({ cfg }) => ({ lang: cfg.target, skip: [...notWorthTapping(cfg)] }),
+  'POST /words': queueWords,
+
+  'POST /session/start': startSession,
+  'POST /session/end': endSession,
+  'POST /produce': checkSentence,
+
+  'GET /export.csv': exportCards,
+  'GET /api/analytics/export.csv': ({ url, cfg, res }) =>
+    asCsv(res, 'loanword-analytics.csv', analytics.exportCsv(currentDeck(cfg), filterOf(url))),
+};
+
+for (const [name, report] of Object.entries(ANALYTICS)) {
+  ROUTES[`GET /api/analytics/${name}`] = ({ url, cfg }) => {
+    const started = performance.now();
+    const body = report(currentDeck(cfg), filterOf(url));
+    return { ...body, ms: Math.round((performance.now() - started) * 100) / 100 };
+  };
+}
+
+async function respond(req, res, url) {
+  const route = ROUTES[`${req.method} ${url.pathname}`];
+  if (!route) {
+    const file = req.method === 'GET' ? staticFile(url.pathname) : null;
+    if (!file) refuse(404, url.pathname.startsWith('/api/analytics/') ? 'unknown report' : 'not found');
+    return send(res, 200, file.type, file.body);
+  }
+  const payload = req.method === 'POST' ? await payloadOf(req) : null;
+  const body = await route({ url, payload, res, cfg: config() });
+  return res.writableEnded ? undefined : json(res, body);
+}
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   keepAlive();
   try {
     const pass = authorised(req);
-    if (!pass) return json(res, { error: 'this trainer needs the token from its own start-up line' }, 401);
+    if (!pass) refuse(401, 'this trainer needs the token from its own start-up line');
     if (pass === 'grant') {
       res.setHeader('set-cookie', `loanword=${TOKEN}; Path=/; SameSite=Strict; Max-Age=604800`);
     }
-
-    if (req.method === 'POST' && url.pathname === '/stop') {
-      json(res, { ok: true });
-      return setTimeout(() => quit('asked to stop'), 50);
-    }
-
-    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
-      return send(res, 200, 'text/html; charset=utf-8', readFileSync(join(UI_ROOT, 'index.html')));
-    }
-
-    if (req.method === 'GET' && url.pathname === '/due') {
-      const cfg = config();
-      const { state, due } = deck(new Date(), cfg);
-      return json(res, {
-        config: { native: cfg.native, target: cfg.target, limit: cfg.dailyLimit },
-        cards: due.map((card) => ({ ...card, isNew: !state.has(card.id) })),
-      });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/state') {
-      const cfg = config();
-      ingestWild(cfg);
-      const loaded = deck(new Date(), cfg);
-      const { state, cards, due } = loaded;
-      const dueIds = new Set(due.map((card) => card.id));
-      const now = new Date();
-      const builds = queueSizes(cfg);
-      return json(res, {
-        config: cfg,
-        categories: enabledCategories(cfg),
-        levels: CEFR_LEVELS,
-
-        pairs: db.deckPairsWithCounts(),
-        uiLanguages: dictionaries(),
-        ability: { ...level.estimate(db.abilityOf(currentDeck(cfg))), floor: cfg.level },
-
-        targets: builds,
-        filing: filing.readProgress(),
-        queued: builds.reduce((sum, row) => sum + row.queued, 0),
-        building: builds.some((row) => row.building),
-        speech: speech.status(activeTargets(cfg)),
-        peekMatches: peekCandidates(readJsonl(peekFile(cfg.target)), cfg.peekPick).length,
-        alphabet: offerAlphabet({ native: cfg.native, target: cfg.target, cards }),
-        starter: suggestStarter({ native: cfg.native, target: cfg.target, cards }),
-        stats: stats(cfg, loaded),
-        usage: usageWindows(),
-        cards: cards.map((card) => {
-          const entry = state.get(card.id);
-          return {
-            ...card,
-            isNew: !entry,
-            isDue: dueIds.has(card.id),
-            due: entry ? entry.due : null,
-            reps: entry ? entry.reps : 0,
-            lapses: entry ? entry.lapses : 0,
-            leech: !!entry && entry.lapses >= db.LEECH_LAPSES,
-            stability: entry ? entry.stability : 0,
-            retrievability: entry ? analytics.retrievabilityOf(entry, now) : 0,
-            mastery: masteryOf(entry),
-          };
-        }),
-      });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/settings') return json(res, publicConfig());
-
-    if (req.method === 'GET' && url.pathname === '/i18n') {
-      const cfg = config();
-      const lang = cfg.uiLang || cfg.native;
-      const file = resolve(join(UI_ROOT, 'i18n', `${lang}.json`));
-      const strings = file.startsWith(UI_ROOT + sep) ? readJson(file, null) : null;
-      const known = strings && typeof strings === 'object' && !Array.isArray(strings);
-      return json(res, {
-        lang: known ? lang : 'en',
-        dir: isRtl(known ? lang : 'en') ? 'rtl' : 'ltr',
-        native: cfg.native,
-        target: cfg.target,
-        targetDir: isRtl(cfg.target) ? 'rtl' : 'ltr',
-        nativeDir: isRtl(cfg.native) ? 'rtl' : 'ltr',
-        strings: known ? strings : {},
-      });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/settings') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      let saved;
-      try {
-        saved = saveSettings(payload);
-      } catch (error) {
-        if (!(error instanceof SamePairError)) throw error;
-        return json(res, { error: 'the language you write in cannot also be a deck you learn' }, 400);
-      }
-      adoptQueue(saved.target);
-      const refiled = payload.categories ? db.refileToFallback(enabledCategories(saved)) : 0;
-      if (refiled) log(`categories narrowed, ${refiled} card(s) moved to everyday`);
-      return json(res, { ...publicConfig(saved), refiled });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/stats') return json(res, stats());
-
-    if (req.method === 'GET' && url.pathname === '/build/status') {
-      return json(res, { targets: queueSizes(), filing: filing.readProgress() });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/categories/rebuild') {
-      const cfg = config();
-      const deckId = db.deckIdIfAny(cfg.native, cfg.target);
-      const cards = deckId === null ? 0 : db.cardsOfDeck(deckId).length;
-      if (!cards) return json(res, { error: 'nothing in this deck to file' }, 409);
-      const started = filing.rebuildInBackground();
-      return json(res, { ok: true, started, cards, filing: filing.readProgress() });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/queue') {
-      return json(res, { profiles: queuePreview() });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/queue/drop') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      const keys = Array.isArray(payload.keys) ? payload.keys : [payload.key];
-      const { dropped, stopped } = dropQueued(keys);
-      return json(res, { ok: true, dropped, stopped, profiles: queuePreview() });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/build') {
-      const started = buildInBackground();
-      return json(res, { ok: true, started, targets: queueSizes() });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/speech/status') {
-      return json(res, speech.status(activeTargets(config())));
-    }
-
-    if (req.method === 'GET' && url.pathname === '/speech') {
-      const cfg = config();
-      const lang = url.searchParams.get('lang') || cfg.target;
-      const text = url.searchParams.get('text') || '';
-      const rendered = await speech.render(text, lang);
-      if (!rendered) return json(res, { error: 'no offline voice for that language' }, 404);
-      res.writeHead(200, { 'content-type': 'audio/wav', 'cache-control': 'no-store' });
-      return res.end(readFileSync(rendered.file));
-    }
-
-    if (req.method === 'GET' && url.pathname === '/clone/preview') {
-      const cfg = config();
-      const from = url.searchParams.get('from') || '';
-      const to = url.searchParams.get('to') || cfg.target;
-      const source = db.deckIdIfAny(cfg.native, from);
-      if (source === null) return json(res, { error: 'no such deck' }, 404);
-      const skip = copiedInto(cfg.native, to);
-      const filter = filterOf(url);
-      const wanted = selectForClone(db.cardsOfDeck(source), {
-        categories: filter.category,
-        levels: filter.cefr,
-        skip,
-        native: cfg.native,
-      });
-      return json(res, { from, to, count: wanted.length, already: skip.size });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/clone/sources') {
-      const cfg = config();
-      const to = url.searchParams.get('to') || cfg.target;
-      const skip = copiedInto(cfg.native, to);
-      const concepts = conceptsInto(cfg.native, to);
-      const sources = db
-        .deckPairsWithCounts()
-        .filter((pair) => pair.total > 0 && !(pair.native === cfg.native && pair.target === to))
-        .map((pair) => {
-          const home = pair.native === cfg.native;
-          return {
-            code: pair.target,
-            deck: `${pair.native}>${pair.target}`,
-            native: pair.native,
-            translated: !home,
-            total: pair.total,
-            fresh: selectForClone(db.cardsOfDeck(db.deckIdIfAny(pair.native, pair.target)), {
-              skip,
-              concepts: home ? concepts : new Set(),
-              native: pair.native,
-            }).length,
-          };
-        });
-      return json(res, { to, native: cfg.native, sources });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/clone') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      const cfg = config();
-      const to = String(payload.to || '');
-      const asked = Array.isArray(payload.sources) ? payload.sources : [payload.from];
-      const list = [...new Set(asked.map((code) => String(code || '').toLowerCase()).filter(Boolean))];
-      if (!list.length) return json(res, { error: 'a clone needs a source deck' }, 400);
-      for (const from of list) {
-        const pair = sourcePair(from, cfg.native);
-        if (pair.native === cfg.native && pair.target === to) {
-          return json(res, { error: 'a deck cannot be cloned onto itself' }, 400);
-        }
-        if (db.deckIdIfAny(pair.native, pair.target) === null) {
-          return json(res, { error: `no ${pair.native}>${pair.target} deck to copy from` }, 400);
-        }
-      }
-      try {
-        const plans = list.map((from) =>
-          planClone({
-            from,
-            to,
-            categories: Array.isArray(payload.categories) ? payload.categories : [],
-            levels: Array.isArray(payload.levels) ? payload.levels : [],
-          }),
-        );
-        const saved = saveSettings({ target: to });
-        buildInBackground();
-        return json(res, {
-          ...plans[plans.length - 1],
-          from: list,
-          queued: plans.reduce((sum, plan) => sum + plan.queued, 0),
-          config: saved,
-        });
-      } catch (error) {
-        return json(res, { error: error.message }, 400);
-      }
-    }
-
-    if (req.method === 'POST' && url.pathname === '/alphabet') {
-      const cfg = config();
-      const record = alphabetRecord(cfg.native, cfg.target);
-      if (!record) return json(res, { error: 'no alphabet for that language' }, 404);
-      appendJsonl(queueFile(cfg.target), [record]);
-      buildInBackground();
-      return json(res, { ok: true, letters: record.letters.length, target: cfg.target });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/intervals') {
-      const id = url.searchParams.get('id');
-      if (!knownId(id)) return json(res, { error: 'unknown card id' }, 404);
-      return json(res, intervals(id));
-    }
-
-    if (req.method === 'POST' && url.pathname === '/grade') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      if (!RATINGS[payload.rating]) return json(res, { error: 'rating must be 1..4' }, 400);
-      if (!knownId(payload.id)) return json(res, { error: 'unknown card id' }, 404);
-      const cfg = config();
-      const result = grade(payload.id, RATINGS[payload.rating], {
-        mode: typeof payload.mode === 'string' ? payload.mode.slice(0, 20) : 'flashcards',
-        ms: Number(payload.ms) || 0,
-        sessionId: Number.isFinite(payload.sessionId) ? payload.sessionId : null,
-      });
-      writeSnapshots(cfg.native, cfg.target);
-      return json(res, result);
-    }
-
-    if (req.method === 'POST' && url.pathname === '/favorite') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      if (!knownId(payload.id)) return json(res, { error: 'unknown card id' }, 404);
-      db.setStar(payload.id, payload.on !== false);
-      return json(res, { ok: true, favorite: payload.on !== false });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/deck/delete') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      const native = String(payload.native || '').toLowerCase();
-      const target = String(payload.target || '').toLowerCase();
-      const deckId = db.deckIdIfAny(native, target);
-      if (deckId === null) return json(res, { error: 'no such deck' }, 404);
-
-      const removed = db.deleteDeck(deckId);
-      const left = db.deckPairsWithCounts().filter((pair) => pair.total > 0);
-      const teaches = left.some((pair) => pair.target === target);
-      const cfg = config();
-      const patch = {};
-      if (!teaches) {
-        patch.targets = (cfg.targets || []).filter((code) => code !== target);
-        patch.paused = (cfg.paused || []).filter((code) => code !== target);
-        forgetTarget(target);
-      }
-      if (cfg.native === native && cfg.target === target) {
-        const next = left[0];
-        if (next) {
-          patch.native = next.native;
-          patch.target = next.target;
-        }
-      }
-      const saved = Object.keys(patch).length ? saveSettings(patch) : cfg;
-      log(`deck deleted ${JSON.stringify({ native, target, removed })}`);
-      return json(res, { ok: true, removed, native, target, config: saved });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/duplicates') {
-      const cfg = config();
-      const groups = db.conceptsShared(currentDeck(cfg)).map((group) => ({
-        concept: group.concept,
-        meaning: group.meaning,
-        cards: group.cards.map((card, index) => ({
-          id: card.id,
-          repeat: group.cards
-            .slice(0, index)
-            .some((earlier) => sameWord(earlier.front, card.front, cfg.target)),
-          front: card.front,
-          back: card.back,
-          example: card.example,
-          reading: card.reading,
-          cefr: card.cefr,
-          category: card.category,
-          created_at: card.created_at,
-          isFavorite: card.starred,
-        })),
-      }));
-      return json(res, { native: cfg.native, target: cfg.target, groups });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/known') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      if (!knownId(payload.id)) return json(res, { error: 'unknown card id' }, 404);
-      db.setKnown(payload.id, payload.on !== false);
-      return json(res, { ok: true, known: payload.on !== false });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/delete') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      if (!knownId(payload.id)) return json(res, { error: 'unknown card id' }, 404);
-      const reason = textIn(payload.reason, MAX_CHARS.reason);
-      return json(res, remove(payload.id, reason));
-    }
-
-    if (req.method === 'GET' && url.pathname === '/stopwords') {
-      const cfg = config();
-      return json(res, { lang: cfg.target, skip: [...notWorthTapping(cfg)] });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/words') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      const cfg = config();
-      const records = pickRecords(payload.words, payload.example, cfg);
-      if (!records.length) return json(res, { error: 'no words to build' }, 400);
-      appendJsonl(queueFile(cfg.target), records);
-      buildInBackground();
-      return json(res, { ok: true, queued: records.length, target: cfg.target });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/rewrite') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      if (!knownId(payload.id)) return json(res, { error: 'unknown card id' }, 404);
-      const cfg = config();
-      const card = db.cardById(payload.id);
-      appendJsonl(queueFile(cfg.target), [rewriteRecord(card, cfg, card.front)]);
-      buildInBackground();
-      return json(res, { ok: true, id: card.id });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/restore') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      if (typeof payload.id !== 'string' || !/^[0-9a-f]{10}$/.test(payload.id)) {
-        return json(res, { error: 'unknown card id' }, 404);
-      }
-      db.restoreCard(payload.id);
-      return json(res, { ok: true, card: db.cardById(payload.id) });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/card') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      if (!knownId(payload.id)) return json(res, { error: 'unknown card id' }, 404);
-      const patch = {};
-      for (const key of ['front', 'back', 'example', 'note', 'reading', 'form']) {
-        if (typeof payload[key] === 'string') patch[key] = textIn(payload[key], MAX_CHARS.field);
-      }
-      if (typeof payload.ipa === 'string') patch.ipa = keepIpa({ ipa: textIn(payload.ipa, MAX_CHARS.ipa) });
-      if (payload.category !== undefined) patch.category = normalizeCategory(payload.category);
-      if (payload.cefr !== undefined) patch.cefr = normalizeCefr(payload.cefr);
-      if (payload.topic !== undefined) patch.topic = normalizeTopic(payload.topic);
-      if (patch.front === '' || patch.back === '') {
-        return json(res, { error: 'front and back cannot be empty' }, 400);
-      }
-      db.updateCard(payload.id, patch);
-      const cfg = config();
-      writeSnapshots(cfg.native, cfg.target, { force: true });
-      return json(res, { ok: true, card: db.cardById(payload.id) });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/topic/rename') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      const category = String(payload.category || '');
-      const from = normalizeTopic(payload.from);
-      const to = normalizeTopic(payload.to);
-      if (!CATEGORIES.includes(category)) return json(res, { error: 'unknown category' }, 400);
-      if (!to) return json(res, { error: 'a chapter needs a name' }, 400);
-      const cfg = config();
-      const moved = db.renameTopic(db.deckId(cfg.native, cfg.target), category, from, to);
-      return json(res, { ok: true, moved, topic: to });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/session/start') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      const cfg = config();
-      const now = new Date();
-      const { id: deckId, state, cards, due } = deck(now, cfg);
-      const category = CATEGORIES.includes(payload.category) ? payload.category : '';
-      const level = CEFR_LEVELS.includes(payload.level) ? payload.level : '';
-      const minutes = SESSION_LENGTHS.includes(Number(payload.minutes)) ? Number(payload.minutes) : cfg.sessionMinutes;
-      const exclude = new Set((Array.isArray(payload.exclude) ? payload.exclude : []).filter(knownId));
-      const wantedTopic = normalizeTopic(payload.topic);
-      const topic = wantedTopic && cards.some((card) => card.topic === wantedTopic) ? wantedTopic : '';
-      const include = new Set(
-        (Array.isArray(payload.include) ? payload.include : []).slice(0, MAX_IDS).filter(knownId),
-      );
-
-      const asked = (card) =>
-        !exclude.has(card.id) &&
-        (!category || card.category === category) &&
-        (!level || card.cefr === level) &&
-        (!topic || card.topic === topic) &&
-        (!include.size || include.has(card.id));
-      const wanted = due.filter(asked);
-      const unseen = cards.filter((card) => !state.has(card.id) && asked(card));
-      const enough = cards.length >= 4;
-      const shape = (card) => {
-        const entry = state.get(card.id);
-        return {
-          id: card.id,
-          category: card.category,
-          example: card.example,
-          front: card.front,
-          type: card.type,
-          seen: !!entry,
-          reps: entry ? entry.reps : 0,
-          stability: entry ? entry.stability : 0,
-          retrievability: entry ? analytics.retrievabilityOf(entry, now) : 0,
-          hasDistractors: enough,
-        };
-      };
-
-      const plan = planSession({
-        due: wanted.map(shape),
-        fresh: unseen.map(shape),
-        minutes,
-        newLimit: Math.max(0, cfg.dailyLimit - db.newCardsToday(deckId)),
-        exercises: cfg.exercises,
-      });
-      if (!plan.steps.length) return json(res, { error: 'nothing is due in that group' }, 409);
-
-      const sessionId = db.openSession(deckId, minutes, plan.steps.length);
-      return json(res, { sessionId, ...plan, category, level, topic });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/session/end') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      const id = Number(payload.id);
-      if (!Number.isFinite(id)) return json(res, { error: 'unknown session' }, 400);
-      const row = db.closeSession(id);
-      if (!row) return json(res, { error: 'unknown session' }, 404);
-      const learned = db
-        .all(
-          `SELECT r.card_id AS id, c.front AS front FROM reviews r JOIN cards c ON c.id = r.card_id
-           JOIN fsrs_state s ON s.card_id = r.card_id
-           WHERE r.session_id = ? AND s.stability >= 21 AND r.stability_before < 21
-           GROUP BY r.card_id`,
-          id,
-        )
-        .map((row) => row.front);
-      const toughest = db.get(
-        `SELECT c.front, c.back, c.example, COUNT(*) AS misses FROM reviews r JOIN cards c ON c.id = r.card_id
-         WHERE r.session_id = ? AND r.rating = 1 GROUP BY r.card_id ORDER BY misses DESC LIMIT 1`,
-        id,
-      );
-      const words = db
-        .all(
-          `SELECT DISTINCT c.front AS front FROM reviews r JOIN cards c ON c.id = r.card_id
-           WHERE r.session_id = ? AND r.rating >= 2 LIMIT 8`,
-          id,
-        )
-        .map((row) => row.front);
-      const cfg = config();
-      writeSnapshots(cfg.native, cfg.target, { force: true });
-      return json(res, {
-        ...row,
-        accuracy: row.reviewed ? row.correct / row.reviewed : 0,
-        learned,
-        toughest,
-        words,
-        produce: cfg.produce !== false && words.length >= 2 && (row.reviewed || 0) >= 2,
-      });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/produce') {
-      const payload = await payloadOf(req, res);
-      if (!payload) return;
-      const cfg = config();
-      if (cfg.produce === false) return json(res, { error: 'production practice is switched off' }, 409);
-      const sentence = textIn(payload.sentence, MAX_CHARS.sentence);
-      const words = (Array.isArray(payload.words) ? payload.words : [])
-        .filter((word) => typeof word === 'string')
-        .slice(0, 8);
-      if (!sentence || words.length < 2) return json(res, { error: 'write one sentence using two of them' }, 400);
-
-      let reply;
-      try {
-        const effort = effortFor('sentence');
-        const answer = await askFull(`The learner wrote:\n${sentence}\n`, () => {}, {
-          system: PRODUCE_BRIEF(cfg, words),
-          effort,
-        });
-        reply = answer.text;
-        recordUsage({ kind: 'sentence', model: modelFor(cfg), effort, target: cfg.target, records: 1, cards: 0, ...answer.usage });
-      } catch (error) {
-        return json(res, { error: error.message }, 502);
-      }
-
-      let parsed = { line: '', used: [] };
-      try {
-        const start = reply.indexOf('{');
-        const end = reply.lastIndexOf('}');
-        parsed = JSON.parse(reply.slice(start, end + 1));
-      } catch {
-        parsed = { line: String(reply).trim().split('\n').filter(Boolean).pop() || '', used: [] };
-      }
-
-      const deckId = currentDeck(cfg);
-      const byFront = new Map(db.cardsOfDeck(deckId).map((card) => [card.front.toLowerCase(), card]));
-      const used = (Array.isArray(parsed.used) ? parsed.used : [])
-        .map((word) => byFront.get(String(word).toLowerCase()))
-        .filter(Boolean);
-      for (const card of used) {
-        if (db.reviewedTodayWithMode(card.id, 'produce')) continue;
-        grade(card.id, Rating.Good, { mode: 'produce', deckId });
-      }
-      return json(res, { line: String(parsed.line || '').slice(0, 300), used: used.map((card) => card.front) });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/cloze') {
-      const id = url.searchParams.get('id');
-      if (!knownId(id)) return json(res, { error: 'unknown card id' }, 404);
-      return json(res, clozeOf(db.cardById(id)) || { error: 'no cloze for this card' });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/analytics/export.csv') {
-      const csv = analytics.exportCsv(currentDeck(), filterOf(url));
-      res.writeHead(200, {
-        'content-type': 'text/csv; charset=utf-8',
-        'content-disposition': 'attachment; filename="loanword-analytics.csv"',
-      });
-      return res.end(csv);
-    }
-
-    if (req.method === 'GET' && url.pathname.startsWith('/api/analytics/')) {
-      const name = url.pathname.slice('/api/analytics/'.length);
-      const handler = ANALYTICS[name];
-      if (!handler) return json(res, { error: 'unknown report' }, 404);
-      const started = performance.now();
-      const body = handler(currentDeck(), filterOf(url));
-      return json(res, { ...body, ms: Math.round((performance.now() - started) * 100) / 100 });
-    }
-
-    if (req.method === 'GET' && url.pathname === '/export.csv') {
-      const cfg = config();
-      const wanted = new Set(
-        (url.searchParams.get('decks') || '')
-          .split(',')
-          .map((pair) => pair.trim().toLowerCase())
-          .filter(Boolean),
-      );
-      const cards =
-        url.searchParams.get('deck') === 'current'
-          ? deck(new Date(), cfg).cards
-          : loadCards().filter((card) => !wanted.size || wanted.has(`${card.native}>${card.target}`));
-      const csv = toCsv(cards, cfg);
-      writeCsv(csv);
-      res.writeHead(200, {
-        'content-type': 'text/csv; charset=utf-8',
-        'content-disposition': 'attachment; filename="loanword.csv"',
-      });
-      return res.end(csv);
-    }
-
-    if (req.method === 'GET') {
-      const file = staticFile(url.pathname);
-      if (file) return send(res, 200, file.type, file.body);
-    }
-
-    return json(res, { error: 'not found' }, 404);
-  } catch (err) {
-    log(`serve ${url.pathname}: ${err?.stack || err}`);
-    if (!res.headersSent) return json(res, { error: String(err?.message || err) }, 500);
-    return res.end();
+    await respond(req, res, url);
+  } catch (error) {
+    if (!(error instanceof Refusal)) log(`serve ${url.pathname}: ${error?.stack || error}`);
+    if (res.headersSent) return res.end();
+    json(res, { error: String(error?.message || error) }, error.status || 500);
+    if (error.status === 413) req.destroy();
   }
 });
 
@@ -1289,7 +1106,6 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 }
 
 if (buildBeforeServing(db.totalCards(), queueSizes().reduce((sum, row) => sum + row.queued, 0))) {
-  const { build } = await import('./build.mjs');
   console.log('First run — building your cards, this takes a minute…');
   await build({ onBatch: (n, total, code) => console.log(`  batch ${n} of ${total} for ${code}…`) }).catch((error) =>
     console.error(`Build failed, nothing was lost: ${error.message}`),

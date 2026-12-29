@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { isMain } from './cli.mjs';
 import { PLUGIN_ROOT } from './store-paths.mjs';
 
 const SOURCE = join(PLUGIN_ROOT, 'node_modules', '@awesome.me', 'webawesome');
@@ -59,6 +60,6 @@ export function vendor() {
   return files;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   console.log(`${vendor().length} files → ui/vendor/webawesome`);
 }

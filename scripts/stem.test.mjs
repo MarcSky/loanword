@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ALGORITHMS, STEM, VENDOR, prefix, stem, stemKey, stemmerFor, wordsOf } from './stem.mjs';
-import { isKnownLanguage } from './languages.mjs';
+import { languageOf } from './languages.mjs';
 
 test('every vendored stemmer is a language the trainer knows', () => {
-  const strays = Object.keys(ALGORITHMS).filter((code) => !isKnownLanguage(code));
+  const strays = Object.keys(ALGORITHMS).filter((code) => !languageOf(code));
   assert.deepEqual(strays, [], 'a stemmer for a language nobody can choose is dead weight');
 });
 

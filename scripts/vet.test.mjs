@@ -8,7 +8,7 @@ const DATA = mkdtempSync(join(tmpdir(), 'loanword-vet-'));
 process.env.CLAUDE_PLUGIN_DATA = DATA;
 process.env.LOANWORD_NO_BUILD = '1';
 
-const { busy, lockFile, readProgress, repair, report } = await import('./vet.mjs');
+const { busy, readProgress, repair, report } = await import('./vet.mjs');
 const { paths, readJsonl, saveSettings, writeJson } = await import('./store.mjs');
 const db = await import('./db.mjs');
 
@@ -25,7 +25,7 @@ saveSettings({ native: 'en', target: 'ka' });
 const DECK = db.deckId('en', 'ka');
 const pair = { native: 'en', target: 'ka' };
 
-const seed = (id, front, back, extra = {}) => ({
+const seed = (front, back, extra = {}) => ({
   deck_id: DECK,
   type: 'phrase',
   front,
@@ -40,9 +40,9 @@ const seed = (id, front, back, extra = {}) => ({
 
 db.insertCards(
   [
-    seed('a', 'დუბლირებული კოდი', 'code that appears in more than one place'),
-    seed('b', 'მონაცემის გადამოწმება', 'checking that data is correct', { keywords: ['validation', 'input'] }),
-    seed('c', 'გადამოწმება', 'verification'),
+    seed('დუბლირებული კოდი', 'code that appears in more than one place'),
+    seed('მონაცემის გადამოწმება', 'checking that data is correct', { keywords: ['validation', 'input'] }),
+    seed('გადამოწმება', 'verification'),
   ],
   ['aaaaaaaa0a', 'aaaaaaaa0b', 'aaaaaaaa0c'],
 );
@@ -106,11 +106,11 @@ esac
 });
 
 test('a second run stands down while one holds the lock', async () => {
-  writeJson(lockFile(), { pid: process.pid });
+  writeJson(paths.vetLock, { pid: process.pid });
   assert.equal(busy(), true);
   const out = await repair({ apply: true });
   assert.match(out.skipped, /already running/);
-  rmSync(lockFile(), { force: true });
+  rmSync(paths.vetLock, { force: true });
   assert.equal(busy(), false);
   assert.equal(readProgress(), null);
 });
@@ -120,10 +120,10 @@ test('a second card for a word the deck already teaches is a repeat, and --apply
   const deck = db.deckId('en', 'de');
   db.insertCards(
     [
-      seed('r1', 'duplizierter Code', 'duplicated code', { deck_id: deck, created_at: '2026-01-01T00:00:00.000Z' }),
-      seed('r2', 'doppelter Code', 'duplicate code', { deck_id: deck, created_at: '2026-01-02T00:00:00.000Z' }),
-      seed('r3', 'duplizierter Code', 'duplicate code', { deck_id: deck, created_at: '2026-01-03T00:00:00.000Z' }),
-      seed('r4', 'Duplikat', 'duplicate', { deck_id: deck, created_at: '2026-01-04T00:00:00.000Z' }),
+      seed('duplizierter Code', 'duplicated code', { deck_id: deck, created_at: '2026-01-01T00:00:00.000Z' }),
+      seed('doppelter Code', 'duplicate code', { deck_id: deck, created_at: '2026-01-02T00:00:00.000Z' }),
+      seed('duplizierter Code', 'duplicate code', { deck_id: deck, created_at: '2026-01-03T00:00:00.000Z' }),
+      seed('Duplikat', 'duplicate', { deck_id: deck, created_at: '2026-01-04T00:00:00.000Z' }),
     ],
     ['bbbbbbbb01', 'bbbbbbbb02', 'bbbbbbbb03', 'bbbbbbbb04'],
   );

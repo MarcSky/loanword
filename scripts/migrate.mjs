@@ -3,6 +3,7 @@
 
 import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { isMain } from './cli.mjs';
 import * as db from './db.mjs';
 import {
   DATA,
@@ -177,7 +178,7 @@ export function rollback() {
   return { restored: true, from: dir };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   const argv = process.argv.slice(2);
   if (argv.includes('--rollback')) console.log(JSON.stringify(rollback(), null, 2));
   else console.log(JSON.stringify(migrate({ dryRun: argv.includes('--dry-run') }), null, 2));

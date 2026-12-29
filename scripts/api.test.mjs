@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,7 +31,7 @@ const CARDS = [
 const id = (index) => String(index).padStart(10, '0');
 
 db.insertCards(
-  CARDS.map(([category, cefr, front, back, example], index) => ({
+  CARDS.map(([category, cefr, front, back, example]) => ({
     deck_id: DECK,
     type: 'phrase',
     front,
@@ -83,11 +83,25 @@ function freePort() {
   });
 }
 
+const BIN = join(DATA, 'bin');
+mkdirSync(BIN);
+const teacherSays = (reply) => {
+  writeFileSync(join(BIN, 'reply.txt'), reply);
+  writeFileSync(join(BIN, 'claude'), `#!/bin/sh\ncat >/dev/null\ncat '${join(BIN, 'reply.txt')}'\n`);
+  chmodSync(join(BIN, 'claude'), 0o755);
+};
+
 const PORT = await freePort();
 const BASE = `http://127.0.0.1:${PORT}`;
 
 const server = spawn('node', [SERVE, '--no-open', '--idle=0'], {
-  env: { ...process.env, CLAUDE_PLUGIN_DATA: DATA, LOANWORD_PORT: String(PORT), LOANWORD_NO_BUILD: '1' },
+  env: {
+    ...process.env,
+    PATH: `${BIN}:${process.env.PATH}`,
+    CLAUDE_PLUGIN_DATA: DATA,
+    LOANWORD_PORT: String(PORT),
+    LOANWORD_NO_BUILD: '1',
+  },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 
@@ -177,6 +191,26 @@ test('the summary counts the deck the settings have open', async () => {
   assert.equal(body.new, 4);
   assert.equal(body.streak.goal, 5);
   assert.equal(body.streak.week.length, 7);
+});
+
+test('a sentence comes back marked, with the lesson, and only a card already met is counted', async () => {
+  const { body: before } = await get('/state');
+  const unseen = before.cards.find((card) => card.isNew).front;
+  const lesson = { wrong: 'teh', right: 'the', rule: 'артикль', lesson: 'сначала h, потом e', example: 'Read the logs.' };
+  teacherSays(JSON.stringify({ line: 'Хорошо', used: ['roll back', unseen, 'roll back'], fixes: [lesson] }));
+  const words = ['roll back', unseen];
+  const { status, body } = await post('/produce', { sentence: ' We roll back teh migration. ', words });
+  assert.equal(status, 200);
+  assert.equal(body.sentence, 'We roll back teh migration.', 'the marks are counted on the sentence sent back');
+  assert.deepEqual(body.fixes, [{ at: 13, ...lesson }]);
+  assert.equal(body.clean, false);
+  assert.deepEqual(body.used, ['roll back'], 'a card never seen is not graded by a guess');
+
+  const { body: after } = await get('/state');
+  assert.equal(after.cards.find((card) => card.front === unseen).isNew, true);
+
+  teacherSays('{"line":"cut of');
+  assert.equal((await post('/produce', { sentence: 'We roll back.', words })).status, 502);
 });
 
 test('a domain filter narrows the reports that read the deck', async () => {
@@ -482,6 +516,26 @@ test('an API key is stored on this machine and never sent back to the browser', 
   const cleared = await post('/settings', { apiKey: '' });
   assert.equal(cleared.body.apiKey, '', 'turning the switch off deletes it');
   assert.equal(JSON.parse(readFileSync(paths.settings, 'utf8')).apiKey, '');
+});
+
+test('no answer that carries the settings carries the whole key', async () => {
+  const key = `sk-ant-api03-${'k'.repeat(40)}`;
+  await post('/settings', { apiKey: key });
+  try {
+    const answers = [
+      await get('/state'),
+      await post('/clone', { sources: ['en'], to: 'sv' }),
+      await post('/settings', { target: 'en' }),
+      await post('/deck/delete', { native: 'ru', target: 'sv' }),
+    ];
+    for (const { status, body } of answers) {
+      assert.equal(status, 200);
+      assert.ok(!JSON.stringify(body).includes(key), 'only the ends of the key may leave this process');
+    }
+    assert.equal(answers[0].body.config.apiKey, `${key.slice(0, 10)}…${key.slice(-4)}`);
+  } finally {
+    await post('/settings', { apiKey: '', target: 'en', targets: ['en'] });
+  }
 });
 
 test('the disabled exercises are honoured by the planner', async () => {
@@ -1120,12 +1174,9 @@ test('every path the browser calls answers, so the interface never says "failed 
   assert.ok(literal.length > 15, `expected the whole interface, found ${literal.length} paths`);
 
   const routes = readFileSync(SERVE, 'utf8');
-  const served = (path) =>
-    routes.includes(`url.pathname === '${path}'`) || routes.includes(`url.pathname.startsWith('${path}`);
-
   const missing = [...literal, ...dynamic]
     .map((path) => path.split('?')[0].replace(/\/$/, ''))
-    .filter((path) => !served(path) && !routes.includes(`startsWith('${path}`));
+    .filter((path) => !new RegExp(`(GET|POST) ${path}['/]`).test(routes));
   assert.deepEqual(missing, [], 'the browser calls a path serve.mjs has no route for');
 
   const crashed = [];

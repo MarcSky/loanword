@@ -14,24 +14,35 @@ import {
   applyTheme,
   categoriesForField,
   categoriesOf,
+  deckKey,
   decks,
   dialogHead,
   esc,
   flagOf,
   forgetDeck,
+  hasOtherDecks,
   icon,
+  interfaceLanguages,
+  isDark,
+  isOpenDeck,
   languageName,
+  leaveDeck,
   levelBlurb,
+  openDeck,
   refresh,
   registerScreen,
   render,
   meta,
   modal,
   saveSetting,
+  segmented,
+  switchButton,
   t,
   tintOf,
   tn,
   toast,
+  toastError,
+  toggled,
 } from './core.js';
 import { captureSwitches, deckChips, watchBuild } from './overview.js';
 import { API_KEY, MAX_CHARS, RANGES, USAGE_WINDOWS } from './limits.js';
@@ -83,7 +94,7 @@ const HELP = {
   ticker: () => [t('Word in the status line'), t('The status line is the line Claude Code prints under your prompt. <code>/loanword:ticker</code> puts one word of the open deck there, the weakest first, and this is how long a word stays before the next one takes its place. Claude Code redraws that line on its own clock, so a number below its refresh interval changes nothing.')],
   picks: () => [t('Which words to show'), t('Pick any mix. The states are combined — starred <b>or</b> slipping — and the levels narrow whatever that leaves. Choose nothing and every card is fair game.')],
   speech: () => [t('Read words aloud'), t('Offline voices only: your browser’s local ones first, then Piper, <code>say</code> or eSpeak NG on this machine. Nothing is ever sent anywhere.')],
-  produce: () => [t('Ask me to write a sentence'), t('The summary asks for a sentence using two of today’s words and answers with one line. The sentence itself is never stored.')],
+  produce: () => [t('Ask me to write a sentence'), t('The summary and Practice take a sentence of yours, mark its mistakes and explain each rule in the language you write in. The sentence itself is never stored.')],
   exercises: () => [t('Question types'), t('Which questions the planner may ask. It picks by how well a card is known — recognition while it is new, production once it holds.')],
   studyMode: () => [t('Default study mode'), t('<b>Flashcards</b> asks you to recall and grade yourself. <b>Learn</b> offers four candidates and grades the click for you.')],
   export: () => [t('Export to Anki'), t('Anki → File → Import, field separator “;”, fields front, back, reading, example, tags.')],
@@ -103,14 +114,13 @@ const stat = (name, text) => `<span class="usage-stat">${icon(name, 'icon-sm ico
 
 let usageRange = 'd7';
 
-const usageRangePicker = () => `<div class="segmented" role="group" aria-label="${esc(t('Spent on cards'))}">
-    ${Object.entries(USAGE_WINDOWS)
-      .map(
-        ([key, days]) => `<button data-act="usage-range" data-value="${key}"
-          aria-pressed="${usageRange === key}">${days + 1}D</button>`,
-      )
-      .join('')}
-  </div>`;
+const usageRangePicker = () =>
+  segmented(
+    t('Spent on cards'),
+    'usage-range',
+    usageRange,
+    Object.entries(USAGE_WINDOWS).map(([key, days]) => [key, `${days + 1}D`]),
+  );
 
 function usagePanel() {
   const windows = app.usage || {};
@@ -161,19 +171,13 @@ function setting(title, control, { help = '', hint = '' } = {}) {
   </div>`;
 }
 
-const sourceKey = (source) => source.deck || source.code;
-
-function syncSources() {
-  return (app.sync?.sources || []).filter((source) => source.fresh > 0);
-}
-
 function syncRow(source) {
-  const key = source.deck || source.code;
-  const picked = app.sync.picked.has(key);
   return `<div class="sync-row" ${source.fresh ? '' : 'data-empty'}>
-    <button class="switch" role="switch" data-act="sync-toggle" data-value="${key}"
-      aria-checked="${picked}" aria-label="${esc(languageName(source.code))}"
-      ${source.fresh ? '' : 'aria-disabled="true"'}></button>
+    ${switchButton(
+      languageName(source.code),
+      app.sync.picked.has(source.deck),
+      `data-act="sync-toggle" data-value="${source.deck}" ${source.fresh ? '' : 'aria-disabled="true"'}`,
+    )}
     <span class="flag">${flagOf(source.code)}</span>
     <span class="sync-lang">${esc(languageName(source.code))}
       ${
@@ -189,7 +193,7 @@ function syncRow(source) {
 
 async function saveCategories(keys, field = 'custom') {
   const saved = await api('/settings', { categories: keys, field }).catch((error) => {
-    toast(error.message || t('Could not save'), 'error');
+    toastError(error, t('Could not save'));
     return null;
   });
   if (!saved) return;
@@ -221,6 +225,8 @@ function categoryChips() {
     })
     .join('');
 }
+
+let filingAsked = false;
 
 function renderTopics() {
   const box = $('#topics-body');
@@ -259,7 +265,7 @@ function renderTopics() {
       )}</span>
       ${
         app.cards.length
-          ? `<button class="btn" data-act="topics-rebuild" ${chosen.busy ? 'disabled' : ''}>
+          ? `<button class="btn" data-act="topics-rebuild" ${filingAsked ? 'disabled' : ''}>
               ${icon('arrows-clockwise', 'icon-sm icon')}
               ${esc(t('File my cards again'))}
             </button>`
@@ -317,7 +323,7 @@ function renderDrop() {
       <h2>${esc(t('Delete the {lang} deck?', { lang }))}</h2>
     </div>
     <p class="lede" style="font-size:.9375rem">${esc(
-      t('{cards} leave your deck, along with what the schedule knew about them. Your review history stays.', {
+      t('{cards} leave your deck, along with their schedule and their review history. This cannot be undone.', {
         cards: tn(asked.total, 'card', 'cards'),
       }),
     )}</p>
@@ -379,8 +385,9 @@ function renderSync() {
   const state = app.sync;
   const box = $('#sync-body');
   if (!state || !box) return;
-  const chosen = syncSources().filter((source) => state.picked.has(sourceKey(source)));
-  const total = chosen.reduce((sum, source) => sum + source.fresh, 0);
+  const total = state.sources
+    .filter((source) => state.picked.has(source.deck))
+    .reduce((sum, source) => sum + source.fresh, 0);
 
   box.innerHTML = `
     ${dialogHead(t('Copy into {lang}', { lang: languageName(app.config.target) }), 'sync-close')}
@@ -401,16 +408,25 @@ function renderSync() {
     </div>`;
 }
 
-const choices = (setting_, values, current) =>
-  `<select class="select" data-setting="${setting_}">
+const settingSwitch = (key, label, on) => switchButton(label, on, `data-setting="${key}"`);
+
+const settingSelect = (key, values, current) =>
+  `<select class="select" data-setting="${key}">
     ${values
       .map(([value, label]) => `<option value="${value}" ${current === value ? 'selected' : ''}>${esc(t(label))}</option>`)
       .join('')}
   </select>`;
 
+const enabledExercises = () => app.config.exercises || EXERCISES.map(([key]) => key);
+
+async function saveAndRender(key, value) {
+  await saveSetting(key, value);
+  render();
+}
+
 function renderSettings() {
   const cfg = app.config;
-  const enabled = Array.isArray(cfg.exercises) ? cfg.exercises : EXERCISES.map(([key]) => key);
+  const enabled = enabledExercises();
 
   $('#page-settings').innerHTML = `
     <div class="page-head"><h1>${esc(t('Settings'))}</h1></div>
@@ -438,7 +454,7 @@ function renderSettings() {
       <div class="decks">${captureSwitches()}</div>
 
       ${
-        (app.pairs || []).some((pair) => pair.total > 0 && !(pair.native === cfg.native && pair.target === cfg.target))
+        hasOtherDecks()
           ? `<button class="btn" style="margin:14px 0 4px" data-act="sync-open">
               ${icon('arrows-clockwise', 'icon-sm icon')} ${esc(t('Copy into {lang}', { lang: languageName(cfg.target) }))}
             </button>`
@@ -446,8 +462,7 @@ function renderSettings() {
       }
 
       ${setting(t('App language'), `<select class="select" data-setting="uiLang">
-          ${['en', ...(app.uiLanguages || [])]
-            .filter((code, index, all) => all.indexOf(code) === index)
+          ${interfaceLanguages()
             .map(
               (code) =>
                 `<option value="${code}" ${UI_LANG === code ? 'selected' : ''}>${esc(languageName(code))}</option>`,
@@ -481,7 +496,7 @@ function renderSettings() {
       </section><section class="panel settings-group"><h2 class="title">${esc(t('Capture'))}</h2>
       ${setting(
         t('Where words come from'),
-        choices('mode', [['active', 'My messages'], ['passive', 'Claude’s replies'], ['both', 'Both']], cfg.mode),
+        settingSelect('mode', [['active', 'My messages'], ['passive', 'Claude’s replies'], ['both', 'Both']], cfg.mode),
         { help: 'mode' },
       )}
       ${setting(
@@ -497,22 +512,20 @@ function renderSettings() {
       )}
       ${setting(
         t('Pronunciation (IPA)'),
-        choices('phonetics', [['auto', 'Automatic'], ['off', 'Off']], cfg.phonetics || 'auto'),
+        settingSelect('phonetics', [['auto', 'Automatic'], ['off', 'Off']], cfg.phonetics || 'auto'),
         { help: 'phonetics' },
       )}
       ${setting(
         t('Make cards automatically'),
-        `<button class="switch" role="switch" data-setting="autoBuild" aria-checked="${!!cfg.autoBuild}"
-          aria-label="${esc(t('Make cards automatically'))}"></button>`,
+        settingSwitch('autoBuild', t('Make cards automatically'), cfg.autoBuild),
         { help: 'autoBuild' },
       )}
 
       </section><section class="panel settings-group"><h2 class="title">${esc(t('Model'))}</h2>
-      ${setting(t('AI model'), choices('model', MODELS, cfg.model || 'sonnet'), { help: 'model' })}
+      ${setting(t('AI model'), settingSelect('model', MODELS, cfg.model || 'sonnet'), { help: 'model' })}
       ${setting(
         t('Use my API key'),
-        `<button class="switch" role="switch" data-act="apikey-toggle" aria-checked="${!!cfg.apiKey}"
-          aria-label="${esc(t('Use my API key'))}"></button>`,
+        switchButton(t('Use my API key'), cfg.apiKey, 'data-act="apikey-toggle"'),
         { help: 'apiKey', hint: cfg.apiKey || t('No key — your Claude subscription writes the cards') },
       )}
 
@@ -531,29 +544,26 @@ function renderSettings() {
       )}
       ${setting(
         t('Session length'),
-        `<div class="segmented" role="group" aria-label="${esc(t('Session length'))}">
-          ${SESSION_LENGTHS.map(
-            (minutes) => `<button data-act="set-minutes" data-value="${minutes}"
-              aria-pressed="${(cfg.sessionMinutes || 10) === minutes}">${minutes} ${esc(t('min'))}</button>`,
-          ).join('')}
-        </div>`,
+        segmented(
+          t('Session length'),
+          'set-minutes',
+          cfg.sessionMinutes || 10,
+          SESSION_LENGTHS.map((minutes) => [minutes, `${minutes} ${esc(t('min'))}`]),
+        ),
       )}
       ${setting(
         t('Study days per week'),
-        `<div class="segmented" role="group" aria-label="${esc(t('Study days per week'))}">
-          ${[1, 2, 3, 4, 5, 6, 7]
-            .map(
-              (days) => `<button data-act="set-goal" data-value="${days}"
-                aria-pressed="${(cfg.weeklyGoal ?? 5) === days}">${days}</button>`,
-            )
-            .join('')}
-        </div>`,
+        segmented(
+          t('Study days per week'),
+          'set-goal',
+          cfg.weeklyGoal ?? 5,
+          [1, 2, 3, 4, 5, 6, 7].map((days) => [days, days]),
+        ),
         { help: 'weeklyGoal' },
       )}
       ${setting(
         t('Show when a card comes back'),
-        `<button class="switch" role="switch" data-setting="showIntervals" aria-checked="${cfg.showIntervals !== false}"
-          aria-label="${esc(t('Show when a card comes back'))}"></button>`,
+        settingSwitch('showIntervals', t('Show when a card comes back'), cfg.showIntervals !== false),
         { help: 'intervals' },
       )}
       ${setting(
@@ -568,32 +578,28 @@ function renderSettings() {
       )}
       ${setting(
         t('Default study mode'),
-        `<div class="segmented" role="group" aria-label="${esc(t('Default study mode'))}">
-          ${['flashcards', 'learn']
-            .map(
-              (mode) => `<button data-act="study-mode" data-value="${mode}" aria-pressed="${cfg.studyMode === mode}">
-                ${esc(t(MODE_LABEL[mode]))}</button>`,
-            )
-            .join('')}
-        </div>`,
+        segmented(
+          t('Default study mode'),
+          'study-mode',
+          cfg.studyMode,
+          ['flashcards', 'learn'].map((mode) => [mode, esc(t(MODE_LABEL[mode]))]),
+        ),
         { help: 'studyMode' },
       )}
       ${setting(
         t('Read words aloud'),
-        choices('speech', [['off', 'Off'], ['reveal', 'On reveal'], ['ask', 'Also at the start of Type it']], cfg.speech || 'reveal'),
+        settingSelect('speech', [['off', 'Off'], ['reveal', 'On reveal'], ['ask', 'Also at the start of Type it']], cfg.speech || 'reveal'),
         { help: 'speech' },
       )}
       ${setting(
         t('Ask me to write a sentence'),
-        `<button class="switch" role="switch" data-setting="produce" aria-checked="${cfg.produce !== false}"
-          aria-label="${esc(t('Ask me to write a sentence'))}"></button>`,
+        settingSwitch('produce', t('Ask me to write a sentence'), cfg.produce !== false),
         { help: 'produce' },
       )}
       ${setting(
         t('Show a card while Claude works'),
         `<div class="control-pair">
-          <button class="switch" role="switch" data-setting="peek" aria-checked="${cfg.peek === 'on'}"
-            aria-label="${esc(t('Show a card while Claude works'))}"></button>
+          ${settingSwitch('peek', t('Show a card while Claude works'), cfg.peek === 'on')}
           <label class="every">
             <input class="input" type="number" min="${RANGES.peekEvery.min}" max="${RANGES.peekEvery.max}" step="1"
               value="${cfg.peekEvery ?? RANGES.peekEvery.fallback}"
@@ -646,13 +652,12 @@ function renderSettings() {
       </section><section class="panel settings-group"><h2 class="title">${esc(t('Appearance'))}</h2>
       ${setting(
         t('Theme'),
-        `<div class="segmented" role="group" aria-label="${esc(t('Theme'))}">
-          ${THEMES.map(
-              ({ value, icon: ic }) => `<button data-act="theme-set" data-value="${value}"
-                aria-pressed="${cfg.theme === value}" aria-label="${esc(t(value))}">${icon(ic, 'icon-sm icon')}</button>`,
-            )
-            .join('')}
-        </div>`,
+        segmented(
+          t('Theme'),
+          'theme-set',
+          cfg.theme,
+          THEMES.map((theme) => [theme.value, icon(theme.icon, 'icon-sm icon'), t(theme.value)]),
+        ),
       )}
 
       </section><section class="panel settings-group"><h2 class="title">${esc(t('Your data'))}</h2>
@@ -684,55 +689,38 @@ Object.assign(ACTIONS, {
     $('#help').showModal();
   },
   'close-help': () => $('#help').close(),
-  'study-mode': async (value) => {
-    await saveSetting('studyMode', value);
-    render();
-  },
-  'set-goal': async (value) => {
-    await saveSetting('weeklyGoal', Number(value));
-    render();
-  },
+  'study-mode': (value) => saveAndRender('studyMode', value),
+  'set-goal': (value) => saveAndRender('weeklyGoal', Number(value)),
+  'set-minutes': (value) => saveAndRender('sessionMinutes', Number(value)),
   'usage-range': (value) => {
     usageRange = value;
     render();
   },
-  'set-minutes': async (value) => {
-    await saveSetting('sessionMinutes', Number(value));
-    render();
-  },
-  'toggle-pick': async (value) => {
-    const current = Array.isArray(app.config.peekPick) ? app.config.peekPick : [];
-    const next = current.includes(value) ? current.filter((key) => key !== value) : [...current, value];
-    await saveSetting('peekPick', next);
-    render();
-  },
-  'toggle-exercise': async (value) => {
-    const current = Array.isArray(app.config.exercises) ? app.config.exercises : EXERCISES.map(([key]) => key);
-    const next = current.includes(value) ? current.filter((key) => key !== value) : [...current, value];
+  'toggle-pick': (value) => saveAndRender('peekPick', toggled(app.config.peekPick || [], value)),
+  'toggle-exercise': (value) => {
+    const next = toggled(enabledExercises(), value);
     if (!next.length) return toast(t('At least one exercise has to stay on'), 'error');
-    await saveSetting('exercises', next);
-    render();
+    return saveAndRender('exercises', next);
   },
-  'theme-set': async (value) => {
+  'theme-set': (value) => {
     applyTheme(value);
-    await saveSetting('theme', value);
-    render();
+    return saveAndRender('theme', value);
   },
   theme: async () => {
-    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    const next = isDark() ? 'light' : 'dark';
     applyTheme(next);
     await saveSetting('theme', next);
     if (app.route === 'settings') render();
   },
   'open-deck': async (value) => {
     const [native, target] = String(value).split('>');
-    if (native === app.config.native && target === app.config.target) return;
-    app.config = await api('/settings', { native, target });
-    app.category = '';
-    app.level = '';
-    app.session = null;
-    await refresh();
-    toast(t('Now studying {lang}', { lang: languageName(app.config.target) }));
+    if (isOpenDeck({ native, target })) return;
+    try {
+      await openDeck(native, target);
+      toast(t('Now studying {lang}', { lang: languageName(target) }));
+    } catch (error) {
+      toastError(error, t('Could not switch that'));
+    }
   },
 });
 
@@ -768,20 +756,20 @@ Object.assign(ACTIONS, {
   },
   'topics-close': () => $('#topics').close(),
   'topics-rebuild': async () => {
-    const chosen = app.topics;
-    if (!chosen || chosen.busy) return;
-    chosen.busy = true;
+    if (filingAsked) return;
+    filingAsked = true;
     renderTopics();
     try {
       const out = await api('/categories/rebuild', {});
+      if (out.started) app.filing = out.filing || { done: 0, total: out.cards };
       $('#topics').close();
       toast(out.started ? t('Filing your cards again') : t('Nothing to file right now'));
       watchBuild();
     } catch (error) {
-      chosen.busy = false;
-      renderTopics();
-      toast(error.message || t('Could not start the build'), 'error');
+      toastError(error, t('Could not start the build'));
     }
+    filingAsked = false;
+    renderTopics();
   },
   'topics-field': async (key) => {
     app.topics = { keys: categoriesForField(key), field: key };
@@ -798,16 +786,13 @@ Object.assign(ACTIONS, {
   'topics-toggle': async (key) => {
     const chosen = app.topics;
     if (!chosen || CORE.includes(key)) return;
-    const on = new Set(chosen.keys);
-    if (on.has(key)) on.delete(key);
-    else on.add(key);
-    app.topics = { keys: categoriesOf([...on]), field: 'custom' };
+    app.topics = { keys: categoriesOf(toggled(chosen.keys, key)), field: 'custom' };
     renderTopics();
     await saveCategories(app.topics.keys);
     renderTopics();
   },
   'pair-open': () => {
-    const taken = new Set((app.pairs || []).map((pair) => pair.target));
+    const taken = new Set(app.pairs.map((pair) => pair.target));
     const free = LANGUAGES.map(([code]) => code).filter((code) => code !== app.config.native && !taken.has(code));
     app.adding = { native: app.config.native, target: free[0] || app.config.target, busy: false };
     $('#pair').showModal();
@@ -826,23 +811,18 @@ Object.assign(ACTIONS, {
     asked.busy = true;
     renderPair();
     try {
-      app.config = await api('/settings', { native: asked.native, target: asked.target });
+      await openDeck(asked.native, asked.target);
       $('#pair').close();
-      app.category = '';
-      app.level = '';
-      app.session = null;
-      forgetDeck();
-      await refresh();
       toast(t('Now {from} → {to}', { from: languageName(app.config.native), to: languageName(app.config.target) }));
     } catch (error) {
       asked.busy = false;
       renderPair();
-      toast(error.message || t('Could not switch that'), 'error');
+      toastError(error, t('Could not switch that'));
     }
   },
   'deck-drop': (value) => {
     const [native, target] = String(value).split('>');
-    const pair = decks().find((entry) => entry.native === native && entry.target === target);
+    const pair = decks().find((entry) => deckKey(entry) === value);
     app.dropping = { native, target, total: pair?.total || 0, busy: false };
     $('#drop').showModal();
     renderDrop();
@@ -853,16 +833,18 @@ Object.assign(ACTIONS, {
     if (!asked || asked.busy) return;
     asked.busy = true;
     renderDrop();
+    const wasOpen = isOpenDeck(asked);
     try {
       const out = await api('/deck/delete', { native: asked.native, target: asked.target });
       $('#drop').close();
       toast(tn(out.removed, 'card removed', 'cards removed'));
-      forgetDeck();
+      if (wasOpen) leaveDeck();
+      else forgetDeck();
       await refresh();
     } catch (error) {
       asked.busy = false;
       renderDrop();
-      toast(error.message || t('Could not delete that deck'), 'error');
+      toastError(error, t('Could not delete that deck'));
     }
   },
   'apikey-toggle': async () => {
@@ -875,7 +857,7 @@ Object.assign(ACTIONS, {
       await saveKey('');
       toast(t('Your Claude subscription writes the cards again'));
     } catch (error) {
-      toast(error.message || t('Could not save'), 'error');
+      toastError(error, t('Could not save'));
     }
     render();
   },
@@ -903,7 +885,7 @@ Object.assign(ACTIONS, {
     } catch (error) {
       asked.busy = false;
       renderKey();
-      toast(error.message || t('Could not save'), 'error');
+      toastError(error, t('Could not save'));
     }
   },
   'sync-open': async () => {
@@ -913,9 +895,9 @@ Object.assign(ACTIONS, {
     try {
       const out = await api('/clone/sources');
       app.sync.sources = out.sources || [];
-      app.sync.picked = new Set(app.sync.sources.filter((source) => source.fresh).map(sourceKey));
+      app.sync.picked = new Set(app.sync.sources.filter((source) => source.fresh).map((source) => source.deck));
     } catch (error) {
-      toast(error.message || t('Could not copy that deck'), 'error');
+      toastError(error, t('Could not copy that deck'));
     }
     app.sync.loading = false;
     renderSync();
@@ -923,9 +905,8 @@ Object.assign(ACTIONS, {
   'sync-toggle': (key) => {
     const state = app.sync;
     if (!state || state.busy) return;
-    if (!state.sources.some((source) => sourceKey(source) === key && source.fresh)) return;
-    if (state.picked.has(key)) state.picked.delete(key);
-    else state.picked.add(key);
+    if (!state.sources.some((source) => source.deck === key && source.fresh)) return;
+    state.picked.delete(key) || state.picked.add(key);
     renderSync();
   },
   'sync-close': () => $('#sync').close(),
@@ -943,7 +924,7 @@ Object.assign(ACTIONS, {
     } catch (error) {
       state.busy = false;
       renderSync();
-      toast(error.message || t('Could not copy that deck'), 'error');
+      toastError(error, t('Could not copy that deck'));
     }
   },
 });

@@ -1,4 +1,4 @@
-const CACHE = 'loanword-shell-v27';
+const CACHE = 'loanword-shell-v30';
 
 const SHELL = [
   '/',
@@ -22,6 +22,7 @@ const SHELL = [
   'study.js',
   'exam.js',
   'practice.js',
+  'writing.js',
   'analytics.js',
   'settings.js',
   'shell.js',

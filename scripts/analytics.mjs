@@ -7,66 +7,62 @@ const engine = fsrs(generatorParameters({ enable_fuzz: false }));
 
 const DAY_MS = 86_400_000;
 
-
 export function shiftDay(days, from = new Date()) {
   const date = new Date(from);
   date.setDate(date.getDate() + days);
   return db.localDay(date);
 }
 
-function scope(deck, filter = {}) {
-  const where = ['r.deck_id = ?'];
-  const params = [deck];
-  if (filter.from) {
-    where.push('r.day >= ?');
-    params.push(filter.from);
-  }
-  if (filter.to) {
-    where.push('r.day <= ?');
-    params.push(filter.to);
-  }
-  const cats = clean(filter.category, CATEGORIES);
-  const levels = clean(filter.cefr, CEFR_LEVELS);
-  if (cats.length) {
-    where.push(`r.category IN (${cats.map(() => '?').join(',')})`);
-    params.push(...cats);
-  }
-  if (levels.length) {
-    where.push(`r.cefr IN (${levels.map(() => '?').join(',')})`);
-    params.push(...levels);
-  }
-  return { join: '', where: where.join(' AND '), params };
-}
-
-function cardScope(deck, filter = {}, alias = '', { ignore = '' } = {}) {
-  const at = alias ? `${alias}.` : '';
-  const where = [`${at}deck_id = ?`, `${at}deleted_at IS NULL`];
-  const params = [deck];
-  const cats = ignore === 'category' ? [] : clean(filter.category, CATEGORIES);
-  const levels = ignore === 'cefr' ? [] : clean(filter.cefr, CEFR_LEVELS);
-  if (cats.length) {
-    where.push(`${at}category IN (${cats.map(() => '?').join(',')})`);
-    params.push(...cats);
-  }
-  if (levels.length) {
-    where.push(`${at}cefr IN (${levels.map(() => '?').join(',')})`);
-    params.push(...levels);
+function narrow(where, params, filter, at = '', ignore = '') {
+  for (const [column, allowed] of [['category', CATEGORIES], ['cefr', CEFR_LEVELS]]) {
+    const values = column === ignore ? [] : clean(filter[column], allowed);
+    if (!values.length) continue;
+    where.push(`${at}${column} IN (${values.map(() => '?').join(',')})`);
+    params.push(...values);
   }
   return { where: where.join(' AND '), params };
 }
+
+function reviewScope(deck, filter = {}) {
+  const where = ['deck_id = ?'];
+  const params = [deck];
+  if (filter.from) {
+    where.push('day >= ?');
+    params.push(filter.from);
+  }
+  if (filter.to) {
+    where.push('day <= ?');
+    params.push(filter.to);
+  }
+  return narrow(where, params, filter);
+}
+
+const cardScope = (deck, filter = {}, ignore = '') =>
+  narrow(['c.deck_id = ?', 'c.deleted_at IS NULL'], [deck], filter, 'c.', ignore);
 
 export function clean(value, allowed) {
   const list = Array.isArray(value) ? value : String(value || '').split(',');
   return list.map((item) => String(item).trim()).filter((item) => allowed.includes(item));
 }
 
+export function reviewsPerDay(deck, days) {
+  const counts = new Map(
+    db
+      .all(
+        'SELECT day, COUNT(*) AS n FROM reviews WHERE deck_id = ? AND day >= ? GROUP BY day',
+        deck,
+        shiftDay(1 - days),
+      )
+      .map((row) => [row.day, row.n]),
+  );
+  return Array.from({ length: days }, (_, index) => {
+    const day = shiftDay(index + 1 - days);
+    return { day, value: counts.get(day) || 0 };
+  });
+}
+
 export function weeklyStreak(deck, goal = 5) {
-  const week = [];
-  for (let i = 6; i >= 0; i--) {
-    const day = shiftDay(-i);
-    const row = db.get('SELECT COUNT(*) AS n FROM reviews WHERE deck_id = ? AND day = ?', deck, day);
-    week.push({ day, reviews: row.n, hit: row.n > 0 });
-  }
+  const week = reviewsPerDay(deck, 7).map(({ day, value }) => ({ day, reviews: value, hit: value > 0 }));
   const days = week.filter((entry) => entry.hit).length;
   return { week, days, goal, met: days >= goal };
 }
@@ -81,7 +77,6 @@ export function retention(deck, days) {
   );
   return row.total ? row.good / row.total : 0;
 }
-
 
 const narrowed = (filter) =>
   clean(filter.category, CATEGORIES).length > 0 || clean(filter.cefr, CEFR_LEVELS).length > 0;
@@ -114,7 +109,7 @@ function deckTotals(deck, filter = {}, now = new Date()) {
     };
   }
 
-  const { where, params } = cardScope(deck, filter, 'c');
+  const { where, params } = cardScope(deck, filter);
   return db.get(
     `SELECT COUNT(*) AS total,
             SUM(CASE WHEN s.card_id IS NULL THEN 1 ELSE 0 END) AS unseen,
@@ -152,13 +147,6 @@ export function summary(deck, filter = {}) {
     deck,
   );
 
-  const spark = db.all(
-    `SELECT day, COUNT(*) AS reviews FROM reviews
-     WHERE deck_id = ? AND day >= ? GROUP BY day ORDER BY day`,
-    deck,
-    shiftDay(-13),
-  );
-
   const streak = weeklyStreak(deck, cfg.weeklyGoal);
 
   return {
@@ -182,7 +170,7 @@ export function summary(deck, filter = {}) {
     junk_rate: db.junkRate(deck),
     mastery: totals.mastery || 0,
     streak,
-    spark: fillDays(spark, 14, 'reviews'),
+    spark: reviewsPerDay(deck, 14),
     wild_7: db.countReviewsWithMode(deck, 'wild', shiftDay(-6)),
     tomorrow: dueOn(deck, shiftDay(1), filter),
   };
@@ -193,7 +181,7 @@ function dueOn(deck, day, filter) {
   if (!narrowed(filter)) {
     return db.get('SELECT COUNT(*) AS n FROM fsrs_state WHERE deck_id = ? AND due <= ?', deck, end).n;
   }
-  const { where, params } = cardScope(deck, filter, 'c');
+  const { where, params } = cardScope(deck, filter);
   return db.get(
     `SELECT COUNT(*) AS n FROM fsrs_state s JOIN cards c ON c.id = s.card_id
      WHERE s.due <= ? AND ${where}`,
@@ -202,24 +190,14 @@ function dueOn(deck, day, filter) {
   ).n;
 }
 
-function fillDays(rows, days, key) {
-  const found = new Map(rows.map((row) => [row.day, row[key]]));
-  const out = [];
-  for (let i = days - 1; i >= 0; i--) {
-    const day = shiftDay(-i);
-    out.push({ day, value: found.get(day) || 0 });
-  }
-  return out;
-}
-
 export function calendar(deck, filter = {}) {
   const days = Math.max(7, Math.min(400, Number(filter.days) || 371));
   const from = shiftDay(-days + 1);
-  const { join, where, params } = scope(deck, { ...filter, from: filter.from || from });
+  const { where, params } = reviewScope(deck, { ...filter, from: filter.from || from });
   const rows = db.all(
-    `SELECT r.day AS day, COUNT(*) AS reviews, SUM(r.was_new) AS new_cards,
-            SUM(r.duration_ms) AS duration_ms
-     FROM reviews r${join} WHERE ${where} GROUP BY r.day ORDER BY r.day`,
+    `SELECT day, COUNT(*) AS reviews, SUM(was_new) AS new_cards,
+            SUM(duration_ms) AS duration_ms
+     FROM reviews WHERE ${where} GROUP BY day ORDER BY day`,
     ...params,
   );
   const found = new Map(rows.map((row) => [row.day, row]));
@@ -241,13 +219,12 @@ export function calendar(deck, filter = {}) {
 export function forecast(deck, filter = {}) {
   const horizon = Math.max(7, Math.min(120, Number(filter.days) || 30));
   const cfg = config();
-  const plain = cardScope(deck, filter);
-  const joined = cardScope(deck, filter, 'c');
+  const { where, params } = cardScope(deck, filter);
 
   const rows = narrowed(filter)
     ? db.all(
-        `SELECT s.due AS due FROM fsrs_state s JOIN cards c ON c.id = s.card_id WHERE ${joined.where}`,
-        ...joined.params,
+        `SELECT s.due AS due FROM fsrs_state s JOIN cards c ON c.id = s.card_id WHERE ${where}`,
+        ...params,
       )
     : db.all('SELECT due FROM fsrs_state WHERE deck_id = ?', deck);
 
@@ -260,7 +237,7 @@ export function forecast(deck, filter = {}) {
     else buckets.set(day, (buckets.get(day) || 0) + 1);
   }
 
-  const total = db.get(`SELECT COUNT(*) AS n FROM cards WHERE ${plain.where}`, ...plain.params).n;
+  const total = db.get(`SELECT COUNT(*) AS n FROM cards c WHERE ${where}`, ...params).n;
   const unseen = total - rows.length;
 
   const days = [];
@@ -276,7 +253,7 @@ export function forecast(deck, filter = {}) {
 }
 
 function bucket(deck, column, keys, filter) {
-  const { where, params } = cardScope(deck, filter, 'c', { ignore: column });
+  const { where, params } = cardScope(deck, filter, column);
   const now = new Date().toISOString();
 
   const rows = db.all(
@@ -334,7 +311,7 @@ export const categories = (deck, filter = {}) => bucket(deck, 'category', enable
 export const cefr = (deck, filter = {}) => bucket(deck, 'cefr', CEFR_LEVELS, filter);
 
 export function memory(deck, filter = {}) {
-  const { where, params } = cardScope(deck, filter, 'c');
+  const { where, params } = cardScope(deck, filter);
   const row = db.get(
     `SELECT COUNT(*) AS total,
             SUM(CASE WHEN s.card_id IS NULL THEN 1 ELSE 0 END) AS fresh,
@@ -365,7 +342,7 @@ const RETRIEVABILITY_BUCKETS = [0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1];
 export function retentionCurve(deck, filter = {}) {
   const now = new Date();
   const stamp = now.toISOString();
-  const { where, params } = cardScope(deck, filter, 'c');
+  const { where, params } = cardScope(deck, filter);
 
   const groups = narrowed(filter)
     ? db.all(
@@ -494,18 +471,18 @@ export function retrievabilityOf(entry, now = new Date()) {
 }
 
 export function activity(deck, filter = {}) {
-  const { join, where, params } = scope(deck, filter);
+  const { where, params } = reviewScope(deck, filter);
   const hours = Array.from({ length: 24 }, (_, hour) => ({ hour, reviews: 0 }));
   const weekdays = Array.from({ length: 7 }, (_, weekday) => ({ weekday, reviews: 0, minutes: 0 }));
 
   for (const row of db.all(
-    `SELECT r.hour AS hour, COUNT(*) AS n FROM reviews r${join} WHERE ${where} AND r.mode <> 'migrated' GROUP BY r.hour`,
+    `SELECT hour, COUNT(*) AS n FROM reviews WHERE ${where} AND mode <> 'migrated' GROUP BY hour`,
     ...params,
   )) {
     if (hours[row.hour]) hours[row.hour].reviews = row.n;
   }
   for (const row of db.all(
-    `SELECT r.weekday AS weekday, COUNT(*) AS n, SUM(r.duration_ms) AS ms FROM reviews r${join} WHERE ${where} GROUP BY r.weekday`,
+    `SELECT weekday, COUNT(*) AS n, SUM(duration_ms) AS ms FROM reviews WHERE ${where} GROUP BY weekday`,
     ...params,
   )) {
     if (weekdays[row.weekday]) {
@@ -514,19 +491,19 @@ export function activity(deck, filter = {}) {
     }
   }
   const wild = db.all(
-    `SELECT r.day AS day, COUNT(*) AS n FROM reviews r${join} WHERE ${where} AND r.mode = 'wild'
-     GROUP BY r.day ORDER BY r.day`,
+    `SELECT day, COUNT(*) AS n FROM reviews WHERE ${where} AND mode = 'wild'
+     GROUP BY day ORDER BY day`,
     ...params,
   );
   return { hours, weekdays, wild: wild.map((row) => ({ day: row.day, reviews: row.n })) };
 }
 
 export function grades(deck, filter = {}) {
-  const { join, where, params } = scope(deck, filter);
+  const { where, params } = reviewScope(deck, filter);
   const rows = db.all(
-    `SELECT r.day AS day, r.rating AS rating, COUNT(*) AS n
-     FROM reviews r${join} WHERE ${where} AND r.rating > 0
-     GROUP BY r.day, r.rating ORDER BY r.day`,
+    `SELECT day, rating, COUNT(*) AS n
+     FROM reviews WHERE ${where} AND rating > 0
+     GROUP BY day, rating ORDER BY day`,
     ...params,
   );
   const byDay = new Map();
@@ -544,7 +521,7 @@ export function grades(deck, filter = {}) {
 
 export function hardest(deck, filter = {}) {
   const limit = Math.max(1, Math.min(50, Number(filter.limit) || 12));
-  const { where, params } = cardScope(deck, filter, 'c');
+  const { where, params } = cardScope(deck, filter);
   const rows = db.all(
     `SELECT c.id, c.front, c.back, c.example, c.category, c.cefr, c.starred,
             s.lapses AS lapses, s.reps AS reviews,
@@ -585,28 +562,20 @@ const csvField = (value) => {
   return /["\n,]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 };
 
-export function level(deck, filter = {}) {
+export function level(deck) {
   const rows = db.all(
-    `SELECT r.day AS day, r.rating AS rating, r.mode AS mode, r.cefr AS cefr,
-            r.difficulty_after AS difficulty, r.was_new AS first
-     FROM reviews r WHERE r.deck_id = ? ORDER BY r.ts, r.id`,
+    `SELECT day, rating, mode, cefr, difficulty_after AS difficulty, was_new AS first
+     FROM reviews WHERE deck_id = ? ORDER BY ts, id`,
     deck,
   );
   const cfg = config();
-  const seed = seedTheta(cfg.level);
-  let state = { theta: seed, n: 0, label: '', bands: {} };
+  let state = { theta: seedTheta(cfg.level), n: 0, label: '', bands: {} };
   const points = [];
   for (const row of rows) {
     const next = update(state, row);
     if (next === state) continue;
     state = next;
-    const last = points[points.length - 1];
-    if (last && last.day === row.day) {
-      last.theta = Number(state.theta.toFixed(4));
-      last.band = state.label;
-      last.n = state.n;
-      continue;
-    }
+    if (points.at(-1)?.day === row.day) points.pop();
     points.push({ day: row.day, theta: Number(state.theta.toFixed(4)), band: state.label, n: state.n });
   }
   return { points, current: estimate(state), floor: cfg.level };

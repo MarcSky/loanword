@@ -6,6 +6,8 @@ import {
   LEVELS,
   api,
   app,
+  cardById,
+  dayString,
   esc,
   go,
   icon,
@@ -14,9 +16,14 @@ import {
   pct,
   registerScreen,
   render,
+  segmented,
+  starButton,
   t,
+  tintOf,
   tn,
   toast,
+  toastError,
+  toggled,
   weekDots,
   weekdayName,
   shortDay,
@@ -56,6 +63,14 @@ const CATEGORY_COLOR = {
   everyday: 'var(--c-everyday)',
 };
 
+export function categoryColor(key, shown = categoryKeys()) {
+  if (CATEGORY_COLOR[key]) return CATEGORY_COLOR[key];
+  const named = Object.keys(CATEGORY_COLOR);
+  const hues = [...named.filter((name) => !shown.includes(name)), ...named];
+  const place = shown.filter((name) => !CATEGORY_COLOR[name]).indexOf(key);
+  return CATEGORY_COLOR[hues[Math.max(0, place) % hues.length]];
+}
+
 const GRADE_SERIES = [
   { key: '1', label: 'Again', color: 'var(--g1)' },
   { key: '2', label: 'Hard', color: 'var(--g2)' },
@@ -71,13 +86,6 @@ const CEFR_COLOR = {
   C1: 'var(--seq-5)',
   C2: 'var(--c-collaboration)',
 };
-
-function dayString(offset) {
-  const date = new Date();
-  date.setDate(date.getDate() + offset);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
 
 export function query({ range = true } = {}) {
   const params = new URLSearchParams();
@@ -105,7 +113,7 @@ const REPORTS = [
   'level',
 ];
 
-export async function loadAnalytics() {
+async function loadAnalytics() {
   const scoped = query();
   const whole = query({ range: false });
   app.analytics.loading = true;
@@ -117,9 +125,8 @@ export async function loadAnalytics() {
       }),
     );
     app.analytics.data = Object.fromEntries(REPORTS.map((name, index) => [name, answers[index]]));
-    app.analytics.ms = Math.max(...answers.map((answer) => answer.ms || 0));
   } catch (error) {
-    toast(error.message || t('Could not load the numbers'), 'error');
+    toastError(error, t('Could not load the numbers'));
     app.analytics.data = null;
   } finally {
     app.analytics.loading = false;
@@ -137,18 +144,21 @@ function demoData() {
     const reviews = Math.max(0, Math.round(base + Math.sin(i / 5) * 7 + ((i * 7) % 5) - 2));
     days.push({ day, reviews, new: Math.min(4, reviews % 5), minutes: Math.round(reviews * 0.22) });
   }
-  const cats = categoryKeys().map((key, index) => ({
-    key,
-    total: [64, 41, 33, 28, 19, 47][index],
-    seen: [58, 36, 27, 21, 15, 39][index],
-    new: [6, 5, 6, 7, 4, 8][index],
-    due: [7, 4, 3, 5, 2, 6][index],
-    learned: [31, 18, 11, 8, 6, 20][index],
-    mastery: [0.62, 0.51, 0.44, 0.38, 0.47, 0.55][index],
-    stability: [24, 18, 13, 11, 15, 20][index],
-    retention: [0.91, 0.87, 0.83, 0.79, 0.88, 0.9][index],
-    lapses: [9, 12, 15, 18, 6, 10][index],
-  }));
+  const cats = categoryKeys().map((key, position) => {
+    const index = position % 6;
+    return {
+      key,
+      total: [64, 41, 33, 28, 19, 47][index],
+      seen: [58, 36, 27, 21, 15, 39][index],
+      new: [6, 5, 6, 7, 4, 8][index],
+      due: [7, 4, 3, 5, 2, 6][index],
+      learned: [31, 18, 11, 8, 6, 20][index],
+      mastery: [0.62, 0.51, 0.44, 0.38, 0.47, 0.55][index],
+      stability: [24, 18, 13, 11, 15, 20][index],
+      retention: [0.91, 0.87, 0.83, 0.79, 0.88, 0.9][index],
+      lapses: [9, 12, 15, 18, 6, 10][index],
+    };
+  });
   return {
     summary: {
       total: 232,
@@ -377,7 +387,7 @@ function filterBar() {
         .map((key) => {
           const info = meta(key);
           return `<button class="chip chip-sm" data-act="an-category" data-value="${key}"
-            aria-pressed="${category.includes(key)}" style="${`--tint:var(--${info.tint});--tint-ink:var(--${info.tint}-ink)`}">
+            aria-pressed="${category.includes(key)}" style="${tintOf(key)}">
             <span class="dot">${icon(info.icon)}</span>${esc(info.label)}</button>`;
         })
         .join('')}
@@ -406,7 +416,7 @@ function domainDonut(rows) {
   const segments = live.map((row) => ({
     key: row.key,
     value: row.total,
-    color: CATEGORY_COLOR[row.key],
+    color: categoryColor(row.key),
     action: 'an-category',
     label: `${meta(row.key).label}: ${row.total}`,
     tip: tipRows(meta(row.key).label, [
@@ -422,7 +432,7 @@ function domainDonut(rows) {
     .map(
       (row) => `<button data-act="an-category" data-value="${row.key}"
         aria-pressed="${app.analytics.category.includes(row.key)}">
-        <span class="swatch" style="--swatch:${CATEGORY_COLOR[row.key]}"></span>
+        <span class="swatch" style="--swatch:${categoryColor(row.key)}"></span>
         ${esc(meta(row.key).label)}<span class="n">${row.total}</span></button>`,
     )
     .join('')}</div>`;
@@ -597,7 +607,7 @@ function hourChart(activity) {
     title: t('By hour of the day'),
     span: 6,
     aria: t('reviews by hour of the day'),
-    body: bars(points, { height: 160, labelEvery: 1, dots: false }),
+    body: bars(points, { height: 160, dots: false }),
     table: table(
       [t('Hour'), t('Reviews')],
       activity.hours.filter((row) => row.reviews).map((row) => [`${row.hour}:00`, row.reviews]),
@@ -740,7 +750,7 @@ function retentionChart(retention) {
           height: 160,
           xLabel: t('days since the last review'),
           xTicks: curve
-            .filter((point, index) => index % Math.max(1, Math.ceil(curve.length / 5)) === 0)
+            .filter((_, index) => index % Math.max(1, Math.ceil(curve.length / 5)) === 0)
             .map((point) => ({ at: Math.log(point.days + 1), label: `${point.days}d` })),
         }) +
         `<p class="lede" style="margin:14px 0 6px;font-size:.75rem">${esc(t('Where the deck sits on that curve'))}</p>` +
@@ -761,10 +771,9 @@ function hardestChart(rows) {
     body: rows.length
       ? `<ul class="mini-rows">${rows
           .map(
-            (row) => `<li class="mini-row" style="${`--tint:var(--${meta(row.category).tint});--tint-ink:var(--${meta(row.category).tint}-ink)`}">
+            (row) => `<li class="mini-row" style="${tintOf(row.category)}">
               <span class="who">
-                <button class="star" data-act="favorite" data-value="${row.id}" aria-pressed="${!!row.starred}"
-                  aria-label="${esc(t('Add to favourites'))}">${icon('star', 'icon-sm icon')}</button>
+                ${starButton(cardById(row.id) || { id: row.id, isFavorite: row.starred })}
                 <button class="star danger" data-act="discard" data-value="${row.id}"
                   aria-label="${esc(t('Delete {word} for good', { word: row.front }))}">${icon('trash', 'icon-sm icon')}</button>
               </span>
@@ -845,23 +854,17 @@ function renderAnalytics() {
           .map((span) => `<section class="chart" data-span="${span}">${skeleton(span === 12 ? 220 : 260)}</section>`)
           .join('')}
       </div>`;
-    if (!app.analytics.loading) loadAnalytics().then(render);
+    if (!app.analytics.loading) loadAnalytics().then(() => app.analytics.data && render());
     return;
   }
 
-  const { range } = app.analytics;
   page.innerHTML = `
     <div class="page-head">
       <div>
         <h1>${t('How it is going')}</h1>
         <p class="lede">${esc(t('Every number here comes from your own review log.'))}</p>
       </div>
-      <div class="segmented" role="group" aria-label="${esc(t('Period'))}">
-        ${RANGES.map(
-          ([key, label]) => `<button data-act="an-range" data-value="${key}" aria-pressed="${range === key}">
-            ${esc(t(label))}</button>`,
-        ).join('')}
-      </div>
+      ${segmented(t('Period'), 'an-range', app.analytics.range, RANGES.map(([key, label]) => [key, esc(t(label))]))}
     </div>
     ${
       demo
@@ -890,40 +893,20 @@ function renderAnalytics() {
     </div>`;
 }
 
-const toggle = (list, value) =>
-  list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
+async function refilter(change) {
+  Object.assign(app.analytics, change);
+  go('analytics');
+  await loadAnalytics();
+  render();
+}
 
 Object.assign(ACTIONS, {
-  'an-range': async (value) => {
-    app.analytics.range = value;
-    app.analytics.data = null;
-    go('analytics');
-    await loadAnalytics();
-    render();
-  },
-  'an-category': async (value) => {
-    app.analytics.category = toggle(app.analytics.category, value);
-    go('analytics');
-    await loadAnalytics();
-    render();
-  },
-  'an-cefr': async (value) => {
-    app.analytics.cefr = toggle(app.analytics.cefr, value);
-    go('analytics');
-    await loadAnalytics();
-    render();
-  },
-  'an-reset': async () => {
-    app.analytics.range = '30d';
-    app.analytics.category = [];
-    app.analytics.cefr = [];
-    go('analytics');
-    await loadAnalytics();
-    render();
-  },
+  'an-range': (range) => refilter({ range, data: null }),
+  'an-category': (value) => refilter({ category: toggled(app.analytics.category, value) }),
+  'an-cefr': (value) => refilter({ cefr: toggled(app.analytics.cefr, value) }),
+  'an-reset': () => refilter({ range: '30d', category: [], cefr: [] }),
   'chart-table': (value) => {
-    if (CHART_TABLES.has(value)) CHART_TABLES.delete(value);
-    else CHART_TABLES.add(value);
+    CHART_TABLES.delete(value) || CHART_TABLES.add(value);
     render();
   },
   'an-csv': () => {

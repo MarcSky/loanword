@@ -1,4 +1,4 @@
-import { $, esc, icon, reducedMotion, t, tn, shortDay, pct } from './core.js';
+import { esc, icon, reducedMotion, t, shortDay, pct } from './core.js';
 
 export const CHART_TABLES = new Set();
 
@@ -65,14 +65,13 @@ export const tipRows = (title, rows) =>
         .join(''),
   );
 
-export function chart(id, { title, note = '', span = 6, aria, body, table, actions = '' }) {
+export function chart(id, { title, note = '', span = 6, aria, body, table }) {
   const showing = CHART_TABLES.has(id);
   return `<section class="chart" data-span="${span}" data-chart="${id}">
     <header class="chart-head">
       <h3>${esc(title)}</h3>
       ${note ? `<p class="lede">${esc(note)}</p>` : ''}
       <span class="spacer"></span>
-      ${actions}
       ${
         table
           ? `<button class="table-toggle" data-act="chart-table" data-value="${id}" aria-pressed="${showing}">
@@ -189,7 +188,7 @@ export function gauge(segments, { size = 190, thickness = 24, center } = {}) {
 
 const W = 600;
 
-export function bars(points, { height = 170, width = W, color = 'var(--accent-tint)', labelEvery = 1, id = '', current = -1, dots = true } = {}) {
+export function bars(points, { height = 170, width = W, color = 'var(--accent-tint)', id = '', current = -1, dots = true } = {}) {
   if (!points.length) return '';
   const max = Math.max(1, ...points.map((point) => point.value));
   const slot = width / points.length;
@@ -225,7 +224,7 @@ export function bars(points, { height = 170, width = W, color = 'var(--accent-ti
 
   const labels = points
     .map((point, index) =>
-      point.axis && index % labelEvery === 0
+      point.axis
         ? `<text class="axis" x="${(index * slot + slot / 2).toFixed(2)}" y="${height - 6}" text-anchor="middle">${esc(point.axis)}</text>`
         : '',
     )
@@ -298,12 +297,12 @@ export function area(points, { height = 190, limit = null, keys = [] } = {}) {
   const layers = keys
     .map((key) => {
       const upper = points.map((point, index) => base[index] + (point[key.key] || 0));
-      const top_edge = upper.map((value, index) => `${x(index).toFixed(2)},${y(value).toFixed(2)}`);
-      const bottom_edge = base
+      const upperEdge = upper.map((value, index) => `${x(index).toFixed(2)},${y(value).toFixed(2)}`);
+      const lowerEdge = base
         .map((value, index) => `${x(index).toFixed(2)},${y(value).toFixed(2)}`)
         .reverse();
       base = upper;
-      return `<path d="M ${top_edge.join(' L ')} L ${bottom_edge.join(' L ')} Z"
+      return `<path d="M ${upperEdge.join(' L ')} L ${lowerEdge.join(' L ')} Z"
         fill="${key.color}" fill-opacity="${key.opacity ?? 0.85}"></path>`;
     })
     .join('');
@@ -320,10 +319,10 @@ export function area(points, { height = 190, limit = null, keys = [] } = {}) {
     })
     .join('');
 
-  const step_label = Math.max(1, Math.ceil(points.length / 6));
+  const labelStep = Math.max(1, Math.ceil(points.length / 6));
   const labels = points
     .map((point, index) =>
-      index % step_label === 0
+      index % labelStep === 0
         ? `<text class="axis" x="${x(index).toFixed(2)}" y="${height - 6}" text-anchor="middle">${esc(shortDay(point.day))}</text>`
         : '',
     )
@@ -416,7 +415,7 @@ export function heatmap(days, peak) {
     })
     .join('');
 
-  return `<div class="chart-scroll"><svg class="heat" viewBox="0 0 ${width} ${height}"
+  return `<div class="chart-scroll"><svg class="heat" viewBox="0 0 ${width} ${height}" preserveAspectRatio="xMinYMid"
     style="min-width:${Math.min(width, 760)}px;height:${height}px">${cells}</svg></div>
     <div class="heat-scale">
       <span>${esc(t('Less'))}</span>
@@ -425,12 +424,10 @@ export function heatmap(days, peak) {
     </div>`;
 }
 
-export function meter(value, { color = 'var(--accent)', size = 'sm', label = '' } = {}) {
-  const inside = size === 'lg' ? `<span class="meter-label">${esc(label || pct(value))}</span>` : '';
-  return `<span class="meter meter-${size}" style="--meter-fill:${color}" role="progressbar"
+export const meter = (value, { color = 'var(--accent)', size = 'sm' } = {}) =>
+  `<span class="meter meter-${size}" style="--meter-fill:${color}" role="progressbar"
     aria-valuenow="${Math.round((value || 0) * 100)}" aria-valuemin="0" aria-valuemax="100"
-    aria-label="${esc(label || pct(value))}"><i style="width:${pct(value)}">${inside}</i></span>`;
-}
+    aria-label="${pct(value)}"><i style="width:${pct(value)}"></i></span>`;
 
 export function gradeDots(recent) {
   const color = { 1: 'var(--g1)', 2: 'var(--g2)', 3: 'var(--g3)', 4: 'var(--g4)' };
@@ -440,5 +437,3 @@ export function gradeDots(recent) {
 }
 
 export const skeleton = (height = 180) => `<div class="skeleton" style="height:${height}px"></div>`;
-
-export { reducedMotion, tn };

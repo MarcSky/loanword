@@ -1,20 +1,18 @@
 #!/usr/bin/env node
 
-import { rmSync } from 'node:fs';
+import { isMain } from './cli.mjs';
 import * as db from './db.mjs';
-import { askFull, chunk, effortFor, heldBy, jsonArray, progressIn, runDetached, topicLines } from './build.mjs';
+import { askFull, cardsFrom, effortFor, runDetached, topicLines } from './build.mjs';
 import { ALL_CATEGORIES } from './categories.mjs';
-import { config, enabledCategories, log, normalizeTopic, paths, recordUsage, writeJson } from './store.mjs';
+import { batchJob } from './job.mjs';
+import { config, enabledCategories, log, normalizeTopic, paths } from './store.mjs';
 
 export const BATCH_CARDS = 60;
 const FILING_MODEL = 'haiku';
 
-export const lockFile = () => paths.filingLock;
-export const progressFile = () => paths.filingProgress;
+const job = batchJob({ lock: paths.filingLock, progress: paths.filingProgress, size: BATCH_CARDS });
 
-export const busy = () => heldBy(lockFile(), progressFile());
-
-export const readProgress = () => progressIn(progressFile());
+export const { busy, readProgress } = job;
 
 export function promptFor(cards, cfg, topics = []) {
   const allowed = enabledCategories(cfg);
@@ -72,55 +70,37 @@ export async function reclassify({ onProgress = () => {} } = {}) {
   if (!cards.length) return { moved: 0, total: 0, batches: 0 };
   if (busy()) return { moved: 0, total: cards.length, batches: 0, skipped: 'a rebuild is already running' };
 
-  writeJson(lockFile(), { pid: process.pid });
-  const startedAt = new Date().toISOString();
-  const batches = chunk(cards, BATCH_CARDS);
   const allowed = enabledCategories(cfg);
-  const report = (done, batch) => {
-    writeJson(progressFile(), { total: cards.length, done, batch, batches: batches.length, startedAt });
-    onProgress(done, batch);
-  };
-
-  try {
-    let moved = 0;
-    report(0, 1);
-    for (const [index, batch] of batches.entries()) {
-      const done = index * BATCH_CARDS;
-      report(done, index + 1);
-      const effort = effortFor('filer');
-      const { text, usage } = await askFull(promptFor(batch, cfg, db.topicsOf(deck)), () => {}, {
-        model: FILING_MODEL,
-        effort,
-      });
-      const filings = acceptedFilings(jsonArray(text), batch, allowed);
-      recordUsage({
+  const effort = effortFor('filer');
+  const { changed: moved, batches } = await job.run(
+    cards,
+    async (batch) => {
+      const prompt = promptFor(batch, cfg, db.topicsOf(deck));
+      const answer = await askFull(prompt, () => {}, { model: FILING_MODEL, effort });
+      const rows = cardsFrom(answer, {
         kind: 'filer',
         model: FILING_MODEL,
         effort,
         target: cfg.target,
         records: batch.length,
-        cards: filings.length,
-        ...usage,
       });
+      const filings = acceptedFilings(rows, batch, allowed);
       db.tx(() => {
-        for (const { id, category, topic } of filings) db.setFiling(id, { category, topic });
+        for (const { id, ...filing } of filings) db.setFiling(id, filing);
       });
-      moved += filings.length;
-      report(done + batch.length, index + 1);
-    }
-    log(`categories rebuilt ${JSON.stringify({ deck: `${cfg.native}>${cfg.target}`, cards: cards.length, moved })}`);
-    return { moved, total: cards.length, batches: batches.length };
-  } finally {
-    rmSync(lockFile(), { force: true });
-    rmSync(progressFile(), { force: true });
-  }
+      return filings.length;
+    },
+    onProgress,
+  );
+  log(`categories rebuilt ${JSON.stringify({ deck: `${cfg.native}>${cfg.target}`, cards: cards.length, moved })}`);
+  return { moved, total: cards.length, batches };
 }
 
 export function rebuildInBackground() {
   return busy() ? false : runDetached(import.meta.url);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   const { ensureMigrated } = await import('./migrate.mjs');
   ensureMigrated();
   try {

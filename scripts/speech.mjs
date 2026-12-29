@@ -1,5 +1,3 @@
-#!/usr/bin/env node
-
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
@@ -111,24 +109,23 @@ export function providerFor(lang) {
 export const ipaAvailable = () => !!onPath('espeak-ng');
 
 const IPA_TIMEOUT_MS = 5_000;
+const RENDER_TIMEOUT_MS = 20_000;
 
-function readProvider(command, args, input, timeout = IPA_TIMEOUT_MS) {
+function runProvider(command, args, input = '', timeout = RENDER_TIMEOUT_MS) {
   return new Promise((resolve) => {
     const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'ignore'] });
     let out = '';
+    const finish = (ok) => {
+      clearTimeout(timer);
+      resolve({ ok, out });
+    };
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      resolve('');
+      finish(false);
     }, timeout);
     child.stdout.on('data', (chunk) => (out += chunk));
-    child.on('error', () => {
-      clearTimeout(timer);
-      resolve('');
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve(code === 0 ? out : '');
-    });
+    child.on('error', () => finish(false));
+    child.on('close', (code) => finish(code === 0));
     child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
@@ -137,8 +134,8 @@ function readProvider(command, args, input, timeout = IPA_TIMEOUT_MS) {
 export async function ipaOf(text, lang) {
   const clean = String(text || '').trim().slice(0, MAX_TEXT);
   if (!clean || !ipaAvailable()) return '';
-  const out = await readProvider('espeak-ng', ['-q', '--ipa', '-v', codeOf(lang), '--stdin'], clean);
-  return out.replace(/\s+/g, ' ').trim().slice(0, MAX_CHARS.ipa);
+  const { ok, out } = await runProvider('espeak-ng', ['-q', '--ipa', '-v', codeOf(lang), '--stdin'], clean, IPA_TIMEOUT_MS);
+  return (ok ? out : '').replace(/\s+/g, ' ').trim().slice(0, MAX_CHARS.ipa);
 }
 
 export function warm(targets = []) {
@@ -166,28 +163,6 @@ export const audioFile = (text, lang) =>
   join(paths.audio, `${codeOf(lang)}-${createHash('sha1').update(String(text)).digest('hex').slice(0, 16)}.wav`);
 
 const MAX_TEXT = 400;
-const RENDER_TIMEOUT_MS = 20_000;
-
-function runProvider(command, args, input, timeout = RENDER_TIMEOUT_MS) {
-  return new Promise((resolve) => {
-    const child = spawn(command, args, { stdio: ['pipe', 'ignore', 'pipe'] });
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      resolve(false);
-    }, timeout);
-    child.on('error', () => {
-      clearTimeout(timer);
-      resolve(false);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve(code === 0);
-    });
-    child.stdin.on('error', () => {});
-    if (input === null) child.stdin.end();
-    else child.stdin.end(input);
-  });
-}
 
 export async function render(text, lang) {
   const clean = String(text || '').trim().slice(0, MAX_TEXT);
@@ -199,35 +174,14 @@ export async function render(text, lang) {
   if (existsSync(out) && statSync(out).size > 0) return { file: out, provider, cached: true };
   mkdirSync(paths.audio, { recursive: true });
 
-  let ok = false;
-  if (provider === 'piper') {
-    ok = await runProvider('piper', ['--model', piperModel(lang), '--output_file', out], clean);
-  } else if (provider === 'say') {
-    ok = await runProvider(
-      'say',
-      ['-v', sayVoiceFor(lang), '--file-format=WAVE', '--data-format=LEI16@22050', '-o', out, clean],
-      null,
-    );
-  } else {
-    ok = await runProvider('espeak-ng', ['-v', codeOf(lang), '-w', out, '--stdin'], clean);
-  }
+  const calls = {
+    piper: () => runProvider('piper', ['--model', piperModel(lang), '--output_file', out], clean),
+    say: () =>
+      runProvider('say', ['-v', sayVoiceFor(lang), '--file-format=WAVE', '--data-format=LEI16@22050', '-o', out, clean]),
+    'espeak-ng': () => runProvider('espeak-ng', ['-v', codeOf(lang), '-w', out, '--stdin'], clean),
+  };
+  const { ok } = await calls[provider]();
 
   if (!ok || !existsSync(out) || !statSync(out).size) return null;
   return { file: out, provider, cached: false };
-}
-
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const argv = process.argv.slice(2);
-  const lang = (argv.find((arg) => arg.startsWith('--lang=')) || '').split('=')[1] || '';
-  if (!lang) {
-    console.log('Usage: node scripts/speech.mjs --lang=ka');
-  } else {
-    const command = piperCommand(lang);
-    console.log(`provider now: ${providerFor(lang) || 'none'}`);
-    console.log(
-      command
-        ? `Piper has a voice for ${lang}. Run this once, by hand:\n\n${command}\n`
-        : `Piper has no packaged voice for ${lang}; install eSpeak NG for a robotic but working one.`,
-    );
-  }
 }

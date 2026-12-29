@@ -61,6 +61,7 @@ export const paths = {
 const safe = (code) => String(code || '').toLowerCase().replace(/[^a-z]/g, '').slice(0, 2) || 'xx';
 
 export const LEECH_LAPSES = 6;
+export const LEARNED_STABILITY_DAYS = 21;
 
 export const queueFile = (target) => join(DATA, `queue.${safe(target)}.jsonl`);
 export const lockFile = (target) => join(DATA, `build.${safe(target)}.lock`);

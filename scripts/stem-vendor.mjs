@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { flag, isMain } from './cli.mjs';
 import { PLUGIN_ROOT } from './store-paths.mjs';
 import { ALGORITHMS, VENDOR } from './stem.mjs';
 
@@ -47,8 +48,8 @@ function generate(dir = CHECKOUT, target = VENDOR, map = ALGORITHMS) {
   return files;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const given = (process.argv.find((arg) => arg.startsWith('--snowball=')) || '').split('=')[1];
+if (isMain(import.meta.url)) {
+  const given = flag('snowball');
   const dir = given || process.env.LOANWORD_SNOWBALL || checkout();
   const files = generate(dir);
   console.log(`${files.length} file(s) in ${VENDOR}`);

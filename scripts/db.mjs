@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DATA, CATEGORIES, CEFR_LEVELS, LEECH_LAPSES, frequentWords, paths } from './store-paths.mjs';
+import { DATA, CATEGORIES, CEFR_LEVELS, LEARNED_STABILITY_DAYS, LEECH_LAPSES, frequentWords, paths } from './store-paths.mjs';
 import { SEED, bandsOf, replay, seedTheta } from './level.mjs';
 import { stem, wordsOf } from './stem.mjs';
 
@@ -604,7 +604,18 @@ export const countCards = (deck) =>
 
 export const totalCards = () => get('SELECT COUNT(*) AS n FROM cards WHERE deleted_at IS NULL').n;
 
-const EDITABLE = new Set([
+function updateColumns(id, fields) {
+  const entries = Object.entries(fields).filter(([, value]) => value !== undefined);
+  if (!entries.length) return false;
+  const sql = `UPDATE cards SET ${entries.map(([column]) => `${column} = ?`).join(', ')} WHERE id = ?`;
+  return Number(run(sql, ...entries.map(([, value]) => String(value ?? '')), id).changes) > 0;
+}
+
+const only = (allowed, patch) => Object.fromEntries(allowed.map((column) => [column, patch[column]]));
+
+const conceptFor = (id, back) => (typeof back === 'string' ? conceptOf(deckOfCard(id), back) : undefined);
+
+const EDITABLE = [
   'front',
   'back',
   'example',
@@ -617,27 +628,23 @@ const EDITABLE = new Set([
   'form',
   'ipa',
   'topic',
-]);
+];
 
-export function updateCard(id, patch) {
-  const fields = Object.entries(patch).filter(([key]) => EDITABLE.has(key));
-  if (!fields.length) return false;
-  if (typeof patch.back === 'string') fields.push(['concept', conceptOf(deckOfCard(id), patch.back)]);
-  const sql = `UPDATE cards SET ${fields.map(([key]) => `${key} = ?`).join(', ')} WHERE id = ?`;
-  return Number(run(sql, ...fields.map(([, value]) => String(value ?? '')), id).changes) > 0;
-}
+const REWRITABLE = ['front', 'back', 'example', 'note', 'keywords', 'reading', 'form', 'ipa', 'topic'];
+
+export const updateCard = (id, patch) =>
+  updateColumns(id, { ...only(EDITABLE, patch), concept: conceptFor(id, patch.back) });
 
 export function rewriteCard(id, patch) {
-  const fields = { ...patch };
-  if (Array.isArray(fields.keywords)) fields.keywords = JSON.stringify(fields.keywords);
-  if (typeof fields.back === 'string') fields.concept = conceptOf(deckOfCard(id), fields.back);
-  const allowed = ['front', 'back', 'concept', 'example', 'note', 'keywords', 'reading', 'form', 'ipa', 'topic'].filter(
-    (key) => fields[key] !== undefined,
-  );
-  if (!allowed.length) return false;
-  const sql = `UPDATE cards SET ${allowed.map((key) => `${key} = ?`).join(', ')} WHERE id = ?`;
-  return Number(run(sql, ...allowed.map((key) => String(fields[key] ?? '')), id).changes) > 0;
+  const keywords = Array.isArray(patch.keywords) ? JSON.stringify(patch.keywords) : patch.keywords;
+  return updateColumns(id, { ...only(REWRITABLE, { ...patch, keywords }), concept: conceptFor(id, patch.back) });
 }
+
+export const setFiling = (id, { category, topic } = {}) =>
+  updateColumns(id, {
+    category: typeof category === 'string' ? category : undefined,
+    topic: typeof topic === 'string' ? topic : undefined,
+  });
 
 export const setStar = (id, on) => run('UPDATE cards SET starred = ? WHERE id = ?', on ? 1 : 0, id);
 
@@ -696,11 +703,9 @@ export function conceptOf(deck, text) {
   return conceptKey(text, { lang: native, stop });
 }
 
-const ABILITY = { theta: SEED, n: 0, label: '', bands: {}, updated_at: '' };
-
 export function abilityOf(deck) {
   const row = get('SELECT theta, n, label, bands, updated_at FROM ability WHERE deck_id = ?', deck);
-  if (!row) return { ...ABILITY, bands: {} };
+  if (!row) return { theta: SEED, n: 0, label: '', bands: {}, updated_at: '' };
   return {
     theta: Number.isFinite(row.theta) ? row.theta : SEED,
     n: Number(row.n) || 0,
@@ -742,15 +747,6 @@ export const conceptsOfDeck = (deck) =>
     ),
   );
 
-export function setFiling(id, { category, topic } = {}) {
-  const fields = [];
-  if (typeof category === 'string') fields.push(['category', category]);
-  if (typeof topic === 'string') fields.push(['topic', topic]);
-  if (!fields.length) return false;
-  const sql = `UPDATE cards SET ${fields.map(([key]) => `${key} = ?`).join(', ')} WHERE id = ?`;
-  return Number(run(sql, ...fields.map(([, value]) => value), id).changes) > 0;
-}
-
 export const renameTopic = (deck, category, from, to) =>
   Number(
     run(
@@ -786,52 +782,26 @@ export function addKnownWords(target, words) {
   }
 }
 
-const PEEK_COLUMNS = `c.front AS front, c.back AS back, c.reading AS reading, c.example AS example,
-            c.cefr AS cefr, c.starred AS starred,
-            s.stability AS stability, s.due AS due, s.lapses AS lapses, s.reps AS reps`;
+const peekRow = ({ starred, ...row }) => ({ ...row, starred: !!starred, seen: (row.reps || 0) > 0 });
 
-const peekRow = (row) => ({ ...row, starred: !!row.starred, seen: (row.reps || 0) > 0 });
-
-export const peekStarred = (deck, limit) =>
+const peekCards = (deck, limit, where, order, ...params) =>
   all(
-    `SELECT ${PEEK_COLUMNS}
+    `SELECT c.front, c.back, c.reading, c.example, c.cefr, c.starred, s.stability, s.due, s.lapses, s.reps
      FROM cards c LEFT JOIN fsrs_state s ON s.card_id = c.id
-     WHERE c.deck_id = ? AND c.deleted_at IS NULL AND c.starred = 1
-     ORDER BY s.due IS NULL, s.due LIMIT ?`,
+     WHERE c.deck_id = ? AND c.deleted_at IS NULL AND ${where}
+     ORDER BY ${order} LIMIT ?`,
     deck,
+    ...params,
     limit,
   ).map(peekRow);
 
-export const peekLeeches = (deck, limit) =>
-  all(
-    `SELECT ${PEEK_COLUMNS}
-     FROM cards c JOIN fsrs_state s ON s.card_id = c.id
-     WHERE c.deck_id = ? AND c.deleted_at IS NULL AND s.lapses >= ?
-     ORDER BY s.due LIMIT ?`,
-    deck,
-    LEECH_LAPSES,
-    limit,
-  ).map(peekRow);
+export const peekStarred = (deck, limit) => peekCards(deck, limit, 'c.starred = 1', 's.due IS NULL, s.due');
 
-export const peekWeakest = (deck, limit) =>
-  all(
-    `SELECT ${PEEK_COLUMNS}
-     FROM cards c JOIN fsrs_state s ON s.card_id = c.id
-     WHERE c.deck_id = ? AND c.deleted_at IS NULL AND s.reps > 0
-     ORDER BY s.due LIMIT ?`,
-    deck,
-    limit,
-  ).map(peekRow);
+export const peekLeeches = (deck, limit) => peekCards(deck, limit, 's.lapses >= ?', 's.due', LEECH_LAPSES);
 
-export const peekUnseen = (deck, limit) =>
-  all(
-    `SELECT ${PEEK_COLUMNS}
-     FROM cards c LEFT JOIN fsrs_state s ON s.card_id = c.id
-     WHERE c.deck_id = ? AND c.deleted_at IS NULL AND s.card_id IS NULL
-     ORDER BY c.created_at DESC LIMIT ?`,
-    deck,
-    limit,
-  ).map(peekRow);
+export const peekWeakest = (deck, limit) => peekCards(deck, limit, 's.reps > 0', 's.due');
+
+export const peekUnseen = (deck, limit) => peekCards(deck, limit, 's.card_id IS NULL', 'c.created_at DESC');
 
 export const weakestFronts = (deck, limit) =>
   all(
@@ -969,6 +939,27 @@ export function closeSession(id) {
   return get('SELECT * FROM sessions WHERE id = ?', id);
 }
 
+export function sessionHighlights(id) {
+  const answered = 'FROM reviews r JOIN cards c ON c.id = r.card_id';
+  const fronts = (sql, ...params) => all(sql, ...params).map((row) => row.front);
+  return {
+    learned: fronts(
+      `SELECT c.front ${answered} JOIN fsrs_state s ON s.card_id = r.card_id
+       WHERE r.session_id = ? AND s.stability >= ? AND r.stability_before < ?
+       GROUP BY r.card_id`,
+      id,
+      LEARNED_STABILITY_DAYS,
+      LEARNED_STABILITY_DAYS,
+    ),
+    toughest: get(
+      `SELECT c.front, c.back, c.example, COUNT(*) AS misses ${answered}
+       WHERE r.session_id = ? AND r.rating = 1 GROUP BY r.card_id ORDER BY misses DESC LIMIT 1`,
+      id,
+    ),
+    words: fronts(`SELECT DISTINCT c.front ${answered} WHERE r.session_id = ? AND r.rating >= 2 LIMIT 8`, id),
+  };
+}
+
 export function junkCard(id, deck, reason, front) {
   const now = new Date();
   run('UPDATE cards SET deleted_at = ? WHERE id = ?', now.toISOString(), id);
@@ -986,12 +977,9 @@ export function junkCard(id, deck, reason, front) {
 export function deleteDeck(deck) {
   return tx(() => {
     const removed = countCards(deck);
-    run('DELETE FROM fsrs_state WHERE deck_id = ?', deck);
-    run('DELETE FROM reviews WHERE deck_id = ?', deck);
-    run('DELETE FROM sessions WHERE deck_id = ?', deck);
-    run('DELETE FROM junk WHERE deck_id = ?', deck);
-    run('DELETE FROM ability WHERE deck_id = ?', deck);
-    run('DELETE FROM cards WHERE deck_id = ?', deck);
+    for (const table of ['fsrs_state', 'reviews', 'sessions', 'junk', 'ability', 'cards']) {
+      run(`DELETE FROM ${table} WHERE deck_id = ?`, deck);
+    }
     run('DELETE FROM decks WHERE id = ?', deck);
     return removed;
   });

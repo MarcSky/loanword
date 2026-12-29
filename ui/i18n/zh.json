@@ -170,7 +170,6 @@
   "Frontend": "前端",
   "Gaming": "游戏",
   "General vocabulary and everything unplaced": "通用词汇及未归类的一切",
-  "Get one line back": "回复一行",
   "Go to Learn": "前往学习",
   "Good": "良好",
   "Good afternoon": "下午好",
@@ -417,7 +416,6 @@
   "The only categories the builder may use. Drop one and its cards move to Everyday.": "生成器只能使用这些分类。移除某个分类后，它的卡片会转到「日常」。",
   "The rules": "规则",
   "The streak asks for a rhythm, not a run. Miss a Tuesday and nothing resets — the week is still there to be met.": "连续天数要的是节奏，不是不间断。错过一个周二不会归零——这一周仍可以完成。",
-  "The summary asks for a sentence using two of today’s words and answers with one line. The sentence itself is never stored.": "总结页请你用今天的两个词造一个句子，并回复一行。句子本身不会被保存。",
   "The trainer is not running": "训练器未运行",
   "The translation is wrong": "翻译有误",
   "Theme": "主题",
@@ -439,7 +437,6 @@
   "Undo": "撤销",
   "Undo the last card you threw away": "恢复最后丢掉的卡片",
   "Unsorted": "未分类",
-  "Use two of these: {words}": "用其中两个：{words}",
   "Used at work": "工作中用到了",
   "Vantage": "中高级",
   "Video": "视频",
@@ -584,7 +581,7 @@
   "you know is left out|you know are left out": {
     "other": "张认识的已排除"
   },
-  "{cards} leave your deck, along with what the schedule knew about them. Your review history stays.": "{cards}将离开卡组，连同日程对它们的记录。你的复习历史会保留。",
+  "{cards} leave your deck, along with their schedule and their review history. This cannot be undone.": "{cards}将离开卡组，连同它们的日程和复习历史。此操作无法撤销。",
   "{cards} queued for {lang}": "{lang}队列中有 {cards}",
   "{cards} ready — {minutes}": "{cards}已就绪——{minutes}",
   "{done} of {goal} days this week": "本周 {goal} 天中已完成 {done} 天",
@@ -659,5 +656,17 @@
   "Every card is written by a Claude you already have: the trainer runs <code>claude -p</code> on this machine as a bare completion, so nothing is sent anywhere else. <b>Sonnet</b> is the default: it follows the lexis rules and judges level. <b>Haiku</b> is cheaper and enough for a language close to yours, but it is the model that wrote definitions where translations were asked for. <b>Opus</b> for the stubborn cases. Every call is logged with its tokens and cost below.": "每张卡片都由你已有的 Claude 编写：训练器在本机以纯补全方式运行 <code>claude -p</code>，因此不会把任何内容发到别处。<b>Sonnet</b> 是默认：它遵守词汇规则并判断等级。<b>Haiku</b> 更便宜，对与你母语相近的语言够用，但正是它在该给译文的地方写了释义。<b>Opus</b> 用于顽固的情况。每次调用的 token 与费用都记录在下方。",
   "With the switch off, the cards are written by the Claude subscription you are already signed into. Paste an Anthropic key and every call is billed to that key instead. The key is kept on this machine, in the settings file beside your deck, and only its first and last characters are ever shown. Turning the switch off deletes it.": "开关关闭时，卡片由你已登录的 Claude 订阅生成。粘贴一个 Anthropic 密钥，之后每次调用都记到该密钥上。密钥保存在本机、卡组旁边的设置文件里，界面只显示它的首尾几个字符。关掉开关就会删除它。",
   "Model": "模型",
-  "Added": "添加时间"
+  "Added": "添加时间",
+  "Check my sentence": "检查我的句子",
+  "Fix it myself": "我自己改",
+  "Mistakes are explained in {lang}, one small rule at a time.": "错误会用{lang}讲解，每次一条小规则。",
+  "Not a single mistake": "一个错误都没有",
+  "Other words": "换几个词",
+  "Reading your sentence…": "正在阅读你的句子…",
+  "The summary and Practice take a sentence of yours, mark its mistakes and explain each rule in the language you write in. The sentence itself is never stored.": "总结页和练习页都可以写一句自己的话：标出错误，并用你的母语讲解每条规则。句子本身不会被保存。",
+  "Try to use two of these": "试着用其中两个",
+  "Write a sentence, get a lesson": "写一句话，学一课",
+  "Write another": "再写一句",
+  "Write one sentence in {lang}": "用{lang}写一个句子",
+  "Write": "写作"
 }

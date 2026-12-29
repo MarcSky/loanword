@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { isMain } from './cli.mjs';
 import { PLUGIN_ROOT } from './store-paths.mjs';
 
 export const CSS_FILE = join(PLUGIN_ROOT, 'ui', 'app.css');
@@ -57,7 +58,7 @@ export function stored() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   const payload = build();
   const counts = Object.entries(payload.themes).map(([theme, values]) => `${theme}: ${Object.keys(values).length}`);
   console.log(`${TOKENS_FILE}\n${counts.join('\n')}`);

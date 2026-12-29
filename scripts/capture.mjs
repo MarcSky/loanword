@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { existsSync, statSync } from 'node:fs';
+import { flag, isMain } from './cli.mjs';
 import { buildInBackground } from './build.mjs';
 import { isLanguage, isUnspaced, minWordLength, scriptOf, sentences, trimToSentence } from './lang.mjs';
 import { peekDue, pickPeek, renderPeek } from './peek.mjs';
@@ -256,8 +257,8 @@ async function main(source) {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const source = (process.argv.find((arg) => arg.startsWith('--source=')) || '').split('=')[1] || 'prompt';
+if (isMain(import.meta.url)) {
+  const source = flag('source') || 'prompt';
   try {
     await main(source);
   } catch (err) {

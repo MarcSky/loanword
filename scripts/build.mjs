@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { flag, isMain } from './cli.mjs';
+import { chunk, heldBy, progressIn } from './job.mjs';
 import { isUnspaced, trimToSentence } from './lang.mjs';
 import { levelFor, windowOf } from './level.mjs';
 import * as speech from './speech.mjs';
@@ -39,7 +42,7 @@ import {
   PLUGIN_ROOT,
 } from './store.mjs';
 
-export const BATCH_RECORDS = 20;
+const BATCH_RECORDS = 20;
 const BUILD_CONCURRENCY = Number(process.env.LOANWORD_BUILD_CONCURRENCY) || 3;
 const MAX_RECORD_CHARS = 400;
 const TOPICS_PER_CATEGORY = 30;
@@ -53,8 +56,6 @@ const timeouts = () => ({
 });
 
 const minutesOf = (ms) => Math.round((ms / 60_000) * 10) / 10;
-
-const STALE_LOCK_MS = 30 * 60_000;
 
 const ROLES = {
   prompt: 'lexicographer',
@@ -93,9 +94,6 @@ export function brief(role = '') {
 }
 
 const TUNING_TRIES = 4;
-
-export const chunk = (rows, size) =>
-  Array.from({ length: Math.ceil(rows.length / size) }, (_, i) => rows.slice(i * size, i * size + size));
 
 export function dedupe(queue) {
   const unique = [];
@@ -246,35 +244,39 @@ export function jsonArray(reply) {
   return rows;
 }
 
+export function cardsFrom({ text, usage }, call) {
+  let cards = [];
+  try {
+    cards = jsonArray(text);
+    return cards;
+  } finally {
+    recordUsage({ ...call, cards: cards.length, ...usage });
+  }
+}
 
 export const STREAM_ARGS = ['--output-format', 'stream-json', '--include-partial-messages', '--verbose'];
 
 export const MAX_CALL_USD = Number(process.env.LOANWORD_MAX_CALL_USD) || 3;
 
+const BARE_COMPLETION = [
+  '--tools',
+  '',
+  '--no-session-persistence',
+  '--max-turns',
+  '1',
+  '--max-budget-usd',
+  String(MAX_CALL_USD),
+];
+
 export const ARGS = {
-  bare: [
-    '--tools',
-    '',
-    '--no-session-persistence',
-    '--max-turns',
-    '1',
-    '--bare',
-    '--max-budget-usd',
-    String(MAX_CALL_USD),
-  ],
+  bare: [...BARE_COMPLETION, '--bare'],
   lean: [
-    '--tools',
-    '',
-    '--no-session-persistence',
-    '--max-turns',
-    '1',
+    ...BARE_COMPLETION,
     '--setting-sources',
     '',
     '--strict-mcp-config',
     '--mcp-config',
     '{"mcpServers":{}}',
-    '--max-budget-usd',
-    String(MAX_CALL_USD),
   ],
 };
 
@@ -295,7 +297,7 @@ export const forgetHelp = () => {
   helpText = null;
 };
 
-export const supportsFlag = (flag) => claudeHelp().includes(flag);
+export const supportsFlag = (option) => claudeHelp().includes(option);
 
 export const cardsSoFar = (text) => (String(text).match(/"front"\s*:/g) || []).length;
 
@@ -528,9 +530,8 @@ async function repaired(first, records, pair, stopWords, { model, system, target
   let fixed = [];
   try {
     const effort = effortFor('repair');
-    const { text, usage } = await askFull(repairPrompt(items, pair), () => {}, { model, system, effort });
-    const raw = jsonArray(text);
-    recordUsage({ kind: 'repair', model, effort, target, records: items.length, cards: raw.length, ...usage });
+    const answer = await askFull(repairPrompt(items, pair), () => {}, { model, system, effort });
+    const raw = cardsFrom(answer, { kind: 'repair', model, effort, target, records: items.length });
     const second = triage(raw, records, pair, stopWords);
     fixed = [...second.kept, ...second.needsRepair.filter((item) => item.soft).map((item) => item.card)];
     rejected += second.rejected.length;
@@ -569,11 +570,11 @@ async function buildBatch({ role, records, pair, model, stopWords, target, onCar
   } catch (error) {
     const tuned = tuneFor(error);
     if (tuned.change !== 'split' || records.length < SPLIT_FLOOR) throw error;
+    const size = Math.ceil(records.length / 2);
     log(`${tuned.note} (${records.length} records)`);
-    rememberTuning({ records: Math.ceil(records.length / 2) });
-    const halves = [records.slice(0, Math.ceil(records.length / 2)), records.slice(Math.ceil(records.length / 2))];
+    rememberTuning({ records: size });
     const built = [];
-    for (const half of halves) {
+    for (const half of chunk(records, size)) {
       built.push(await buildBatch({ role, records: half, pair, model, stopWords, target, onCards }));
     }
     return {
@@ -582,8 +583,7 @@ async function buildBatch({ role, records, pair, model, stopWords, target, onCar
       repaired: built.reduce((sum, run) => sum + run.repaired, 0),
     };
   }
-  const raw = jsonArray(answer.text);
-  recordUsage({ kind: role, model, effort, target, records: records.length, cards: raw.length, ...answer.usage });
+  const raw = cardsFrom(answer, { kind: role, model, effort, target, records: records.length });
   const first = triage(raw, records, pair, stopWords);
   return repaired(first, records, pair, stopWords, { model, system, target });
 }
@@ -599,45 +599,8 @@ export async function pool(items, limit, work) {
   await Promise.all(lanes);
 }
 
-const pidIn = (file) => {
-  const raw = readFileSync(file, 'utf8').trim();
-  const parsed = raw.startsWith('{') ? readJson(file, {})?.pid : raw;
-  return Number(parsed);
-};
-
-export const running = (pid) => {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-};
-
-export function heldBy(lock, progress = '') {
-  try {
-    const fresh = Date.now() - statSync(lock).mtimeMs < STALE_LOCK_MS;
-    if (fresh && running(pidIn(lock))) return true;
-  } catch {
-    return false;
-  }
-  rmSync(lock, { force: true });
-  if (progress) rmSync(progress, { force: true });
-  return false;
-}
-
-export const progressIn = (file) => {
-  const seen = readJson(file, null);
-  return seen && typeof seen.total === 'number' ? seen : null;
-};
-
 export const locked = (target) =>
   target ? heldBy(lockFile(target), progressFile(target)) : heldBy(paths.lock);
-
-function buildTargets(cfg = config()) {
-  return captureTargets(cfg);
-}
 
 export const readProgress = (target) => progressIn(progressFile(target));
 
@@ -659,7 +622,7 @@ function rememberFailure(target, reason, records) {
 export const forgetFailure = (target) => rmSync(failedFile(target), { force: true });
 
 export function queueSizes(cfg = config()) {
-  return buildTargets(cfg).map((target) => {
+  return captureTargets(cfg).map((target) => {
     const building = locked(target);
     const progress = building ? readProgress(target) : null;
     const failure = building ? null : readFailure(target);
@@ -667,13 +630,13 @@ export function queueSizes(cfg = config()) {
       target,
       queued: countJsonl(queueFile(target)),
       building,
-      done: progress ? Math.min(progress.done, progress.total) : 0,
-      total: progress ? progress.total : 0,
-      batch: progress ? progress.batch || 0 : 0,
-      batches: progress ? progress.batches || 0 : 0,
-      startedAt: progress ? progress.startedAt : '',
-      failed: failure ? failure.reason : '',
-      hint: failure ? failure.hint || '' : '',
+      done: Math.min(progress?.done ?? 0, progress?.total ?? 0),
+      total: progress?.total ?? 0,
+      batch: progress?.batch || 0,
+      batches: progress?.batches || 0,
+      startedAt: progress?.startedAt ?? '',
+      failed: failure?.reason ?? '',
+      hint: failure?.hint || '',
     };
   });
 }
@@ -686,7 +649,7 @@ const previewText = (row) => {
 };
 
 export function queuePreview(cfg = config()) {
-  return buildTargets(cfg).map((target) => {
+  return captureTargets(cfg).map((target) => {
     const seen = new Set();
     const rows = [];
     for (const row of readJsonl(queueFile(target))) {
@@ -710,7 +673,7 @@ export function dropQueued(keys, cfg = config()) {
   if (!wanted.size) return { dropped: 0, stopped: 0 };
   let dropped = 0;
   let stopped = 0;
-  for (const target of buildTargets(cfg)) {
+  for (const target of captureTargets(cfg)) {
     const gone = readJsonl(queueFile(target)).filter((row) => wanted.has(recordKey(row)));
     if (!gone.length) continue;
     dropped += dropFromQueue(queueFile(target), gone);
@@ -744,10 +707,9 @@ export async function buildOne(target, { onBatch = () => {}, cfg = config() } = 
   const pair = { ...cfg, target };
   const file = queueFile(target);
   const queue = readJsonl(file);
-  if (!queue.length) return { target, batches: 0, added: 0, cards: [] };
-  if (locked(target)) {
-    return { target, batches: 0, added: 0, cards: [], skipped: 'a build is already running' };
-  }
+  const nothing = { target, batches: 0, added: 0, cards: [] };
+  if (!queue.length) return nothing;
+  if (locked(target)) return { ...nothing, skipped: 'a build is already running' };
 
   writeFileSync(lockFile(target), String(process.pid));
   forgetFailure(target);
@@ -784,10 +746,7 @@ export async function buildOne(target, { onBatch = () => {}, cfg = config() } = 
         const built = await buildBatch({ role, records, pair, model, stopWords, target, onCards: (n) => report(n) });
         const kept = await fillIpa(built.kept, target, cfg);
         const result = commit(kept, { native: cfg.native, target, records: [...records, ...extras] });
-        totals.added += result.added;
-        totals.rewritten += result.rewritten;
-        totals.dropped += result.dropped;
-        totals.queueCleared += result.queueCleared;
+        for (const key of ['added', 'rewritten', 'dropped', 'queueCleared']) totals[key] += result[key];
         totals.repaired += built.repaired;
         totals.rejected += built.rejected;
         totals.cards.push(...result.cards);
@@ -817,7 +776,7 @@ export async function buildOne(target, { onBatch = () => {}, cfg = config() } = 
 export async function build({ onBatch = () => {}, target = '' } = {}) {
   const cfg = config();
   adoptQueue(cfg.target);
-  const targets = target ? [target] : buildTargets(cfg);
+  const targets = target ? [target] : captureTargets(cfg);
   const settled = await Promise.allSettled(targets.map((code) => buildOne(code, { onBatch, cfg })));
 
   const runs = [];
@@ -853,7 +812,7 @@ export const buildBeforeServing = (cards, queued, env = process.env) =>
 
 export function runDetached(moduleUrl) {
   if (process.env.LOANWORD_NO_BUILD) return false;
-  spawn(process.execPath, [new URL(moduleUrl).pathname], {
+  spawn(process.execPath, [fileURLToPath(moduleUrl)], {
     env: { ...process.env, LOANWORD_BUILDING: '1' },
     stdio: 'ignore',
     detached: true,
@@ -863,7 +822,7 @@ export function runDetached(moduleUrl) {
 
 export function buildInBackground() {
   const cfg = config();
-  const targets = buildTargets(cfg);
+  const targets = captureTargets(cfg);
   const records = targets.reduce((sum, target) => sum + countJsonl(queueFile(target)), 0);
   if (!records) return false;
   if (targets.every((target) => locked(target))) return false;
@@ -872,9 +831,9 @@ export function buildInBackground() {
   return runDetached(import.meta.url);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   const quiet = process.argv.includes('--quiet');
-  const target = (process.argv.find((arg) => arg.startsWith('--target=')) || '').split('=')[1] || '';
+  const target = flag('target') || '';
   try {
     const result = await build({
       target,

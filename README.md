@@ -53,6 +53,12 @@ turns those words into flashcards, and schedules them with FSRS.
 /plugin install loanword
 ```
 
+On Claude Code 2.1.275 or later, one line does both:
+
+```
+/plugin install loanword --marketplace MarcSky/loanword
+```
+
 Asks for your native language, the language you are learning and the capture
 mode. Needs Node 22.13 or newer.
 
@@ -88,7 +94,7 @@ Six screens, served off disk, no build step, no framework, no network.
 | Screen | What it holds |
 |---|---|
 | Overview | What is due, the daily-goal ring, categories, eight weeks of rhythm, the build queue |
-| Practice | Flashcards, Learn mode, and a graded Test — none of them touch the FSRS schedule |
+| Practice | Flashcards, Learn mode, and a graded Test — none of them touch the FSRS schedule. **Write** takes a sentence of yours, marks its spelling and punctuation mistakes, and explains each rule in your own language; the sentence goes to Claude in one call and is never stored, and a card already met that you used in it counts as a review |
 | Deck | Search, filters, edit in place, star, remove with undo; Chapters groups by category and topic |
 | Study | A planned session; a new card is shown once with both sides, then returns as a typed question |
 | Analytics | Your review log, a table behind every chart, Markdown or CSV export |

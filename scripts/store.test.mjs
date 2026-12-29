@@ -14,10 +14,8 @@ const {
   bucketStats,
   cardId,
   cardWords,
-  CATEGORIES,
   commit,
   config,
-  cardsForPair,
   fallbackPair,
   normalizeCategory,
   normalizeCefr,
@@ -68,6 +66,7 @@ const {
 } = await import('./store.mjs');
 
 const db = await import('./db.mjs');
+const cardsForPair = ({ native, target }) => db.cardsOfDeck(db.deckId(native, target));
 const { migrate } = await import('./migrate.mjs');
 
 const scratch = [];
@@ -762,7 +761,7 @@ test('an install path still wins over anything found on disk', () => {
 });
 
 test('a directory without cards is not a deck, and a migrated one is never picked', () => {
-  const { home, store } = fakeHome('loanword-loanword');
+  const { store } = fakeHome('loanword-loanword');
   mkdirSync(join(store, 'loanword-empty'), { recursive: true });
   mkdirSync(join(store, 'loanword.migrated-2026-09-01'), { recursive: true });
   writeFileSync(join(store, 'loanword.migrated-2026-09-01', 'cards.jsonl'), '{"front":"a","back":"b"}\n');
@@ -902,7 +901,7 @@ test('bucket stats keep every bucket, including the empty ones', () => {
     { id: 'b', category: 'engineering' },
     { id: 'c', category: 'process' },
   ];
-  const state = { a: { stability: 21 }, b: { stability: 0 } };
+  const state = new Map([['a', { stability: 21 }], ['b', { stability: 0 }]]);
   const rows = bucketStats(['engineering', 'process', 'phrasing'], cards, state, (card) => card.category);
 
   assert.deepEqual(rows.map((row) => row.key), ['engineering', 'process', 'phrasing']);

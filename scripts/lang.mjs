@@ -68,8 +68,6 @@ const MIN_WORD_BY_SCRIPT = {
 
 export { isUnspaced, scriptOf };
 
-export const scriptPattern = (script) => SCRIPT_PATTERNS[script] || null;
-
 export const minWordLength = (script) => MIN_WORD_BY_SCRIPT[script] ?? 4;
 
 export function scriptRatio(text, script) {

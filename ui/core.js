@@ -5,7 +5,6 @@ import { summarize } from './chapters.js';
 import { SESSION_LENGTHS } from './limits.js';
 import { ALL_CATEGORIES, CATEGORY, CORE, FIELDS, categoriesForField, categoriesOf, groupByCategory } from './categories.js';
 
-
 export { ALL_CATEGORIES, CATEGORY, CORE, FIELDS, categoriesForField, categoriesOf, groupByCategory };
 
 export const categoryKeys = () => categoriesOf(app.config.categories);
@@ -157,51 +156,46 @@ const dirOf = (code) => (isRtl(code) ? 'rtl' : 'ltr');
 
 export const langAttrs = (code) => `lang="${code || ''}" dir="${dirOf(code)}"`;
 
-export function relativeDay(iso) {
-  if (!iso) return '';
-  const days = Math.round((new Date(iso) - Date.now()) / 864e5);
-  try {
-    return new Intl.RelativeTimeFormat(UI_LANG, { numeric: 'auto' }).format(days, 'day');
-  } catch {
-    return `${Math.abs(days)}d`;
-  }
-}
+const daysUntil = (iso) => Math.round((new Date(iso) - Date.now()) / 864e5);
 
-export function ago(iso) {
-  if (!iso) return '';
-  const days = Math.round((new Date(iso) - Date.now()) / 864e5);
-  const [value, unit] =
-    Math.abs(days) < 30 ? [days, 'day'] : Math.abs(days) < 365 ? [Math.round(days / 30), 'month'] : [Math.round(days / 365), 'year'];
+function relative(value, unit) {
   try {
     return new Intl.RelativeTimeFormat(UI_LANG, { numeric: 'auto' }).format(value, unit);
   } catch {
-    return `${Math.abs(days)}d`;
+    return `${Math.abs(value)}${unit[0]}`;
   }
 }
 
-export const shortDay = (day) => {
-  try {
-    return new Intl.DateTimeFormat(UI_LANG, { month: 'short', day: 'numeric' }).format(new Date(`${day}T12:00:00`));
-  } catch {
-    return day;
-  }
-};
+export const relativeDay = (iso) => (iso ? relative(daysUntil(iso), 'day') : '');
 
-export const monthName = (yearMonth) => {
-  try {
-    return new Intl.DateTimeFormat(UI_LANG, { month: 'short' }).format(new Date(`${yearMonth}-15T12:00:00`));
-  } catch {
-    return yearMonth;
-  }
-};
+export function ago(iso) {
+  if (!iso) return '';
+  const days = daysUntil(iso);
+  if (Math.abs(days) < 30) return relative(days, 'day');
+  return Math.abs(days) < 365 ? relative(Math.round(days / 30), 'month') : relative(Math.round(days / 365), 'year');
+}
 
-export const weekdayName = (index, style = 'short') => {
+function formatDate(date, options, fallback) {
   try {
-    return new Intl.DateTimeFormat(UI_LANG, { weekday: style }).format(new Date(2024, 0, 7 + index));
+    return new Intl.DateTimeFormat(UI_LANG, options).format(date);
   } catch {
-    return ['S', 'M', 'T', 'W', 'T', 'F', 'S'][index];
+    return fallback;
   }
-};
+}
+
+export const shortDay = (day) => formatDate(new Date(`${day}T12:00:00`), { month: 'short', day: 'numeric' }, day);
+
+export const monthName = (yearMonth) => formatDate(new Date(`${yearMonth}-15T12:00:00`), { month: 'short' }, yearMonth);
+
+export const weekdayName = (index, style = 'short') =>
+  formatDate(new Date(2024, 0, 7 + index), { weekday: style }, ['S', 'M', 'T', 'W', 'T', 'F', 'S'][index]);
+
+export function dayString(offset = 0) {
+  const date = new Date();
+  date.setDate(date.getDate() + offset);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
 
 const RECONNECT_MS = 3000;
 
@@ -250,14 +244,24 @@ export async function api(path, payload) {
   return response.json();
 }
 
+const prepareCard = (card) => ({
+  ...card,
+  isFavorite: !!card.starred,
+  haystack: [card.front, card.back, card.example, ...(card.keywords || [])].join(' ').toLowerCase(),
+});
+
+export function replaceCard(card) {
+  app.cards = app.cards.map((entry) => (entry.id === card.id ? prepareCard({ ...entry, ...card }) : entry));
+}
+
+export function dropCard(id) {
+  app.cards = app.cards.filter((card) => card.id !== id);
+}
+
 export async function load() {
   const state = await api('/state');
 
-  app.cards = state.cards.map((card) => ({
-    ...card,
-    isFavorite: !!card.starred,
-    haystack: [card.front, card.back, card.example, ...(card.keywords || [])].join(' ').toLowerCase(),
-  }));
+  app.cards = state.cards.map(prepareCard);
   app.pairs = state.pairs || [];
   app.uiLanguages = state.uiLanguages || [];
   app.stats = state.stats;
@@ -286,6 +290,15 @@ export function toast(message, tone = 'ok', action = '') {
   toastTimer = setTimeout(() => delete node.dataset.show, action ? 6000 : 2600);
 }
 
+export const toastError = (error, fallback) => toast(error.message || fallback, 'error');
+
+export const undoToast = (message, id, key = '') =>
+  toast(
+    message,
+    'ok',
+    `<button class="undo" data-act="undo-junk" data-value="${id}">${esc(t('Undo'))}${key ? ` <kbd>${key}</kbd>` : ''}</button>`,
+  );
+
 export const hideToast = () => {
   clearTimeout(toastTimer);
   delete $('#toast').dataset.show;
@@ -304,6 +317,26 @@ export function ring(value, { size = 40, label = pct(value), hole = 'var(--tint)
   return `<div class="ring" style="--value:${value.toFixed(3)};--size:${size}px;--ring-hole:${hole}"
     role="img" aria-label="${esc(t('{n} mastered', { n: label }))}"><span class="ring-label">${esc(label)}</span></div>`;
 }
+
+export const starButton = (card) => `<button class="star" data-act="favorite" data-value="${card.id}"
+  aria-pressed="${!!card.isFavorite}"
+  aria-label="${esc(card.isFavorite ? t('Remove from favourites') : t('Add to favourites'))}">
+  ${icon(card.isFavorite ? 'star-fill' : 'star', 'icon-sm icon')}
+</button>`;
+
+export const segmented = (label, action, current, options) =>
+  `<div class="segmented" role="group" aria-label="${esc(label)}">${options
+    .map(
+      ([value, content, name = '']) => `<button data-act="${action}" data-value="${value}" aria-pressed="${value === current}"
+        ${name ? `title="${esc(name)}" aria-label="${esc(name)}"` : ''}>${content}</button>`,
+    )
+    .join('')}</div>`;
+
+export const switchButton = (label, on, attributes) =>
+  `<button class="switch" role="switch" ${attributes} aria-checked="${!!on}" aria-label="${esc(label)}"></button>`;
+
+export const toggled = (list, value) =>
+  list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
 
 export function levelChips(active, action) {
   return `<div class="filters" role="group" aria-label="${esc(t('Filter by CEFR level'))}">
@@ -345,13 +378,7 @@ export function emptyState({ art, title, body, action = '' }) {
 export function weekDots(weekly, { big = false } = {}) {
   if (!weekly?.week) return '';
   const today = weekly.week[weekly.week.length - 1]?.day;
-  const initial = (day) => {
-    try {
-      return weekdayName(new Date(`${day}T12:00:00`).getDay(), 'narrow');
-    } catch {
-      return '';
-    }
-  };
+  const initial = (day) => weekdayName(new Date(`${day}T12:00:00`).getDay(), 'narrow');
   return `<span class="week-dots${big ? ' week-dots-big' : ''}" role="img"
     aria-label="${esc(t('{done} of {goal} days this week', { done: weekly.days, goal: weekly.goal }))}">
     ${weekly.week
@@ -363,6 +390,8 @@ export function weekDots(weekly, { big = false } = {}) {
       .join('')}
   </span>`;
 }
+
+export const isTyping = (event) => /^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName);
 
 export const isDark = () => document.documentElement.dataset.theme === 'dark';
 
@@ -473,7 +502,7 @@ export const registerScreen = (id, fn) => {
 };
 
 function sidebarItems(prefix = 'sb') {
-  const due = app.cards.filter((card) => card.isDue).length;
+  const due = dueCount();
   const closed = document.documentElement.dataset.rail === 'closed' && prefix === 'sb';
   return ROUTES.map((route) => {
     const current = app.route === route.id;
@@ -528,33 +557,39 @@ export function ringSvg(value, { size = 96, stroke = 8, label = '', unit = '', c
   </div>`;
 }
 
+export const deckKey = ({ native, target }) => `${native}>${target}`;
+
+export const isOpenDeck = (pair) => deckKey(pair) === deckKey(app.config);
+
+export const hasOtherDecks = () => app.pairs.some((pair) => pair.total > 0 && !isOpenDeck(pair));
+
+const dueCount = () => app.cards.filter((card) => card.isDue).length;
+
+export const interfaceLanguages = () => [...new Set(['en', ...app.uiLanguages])];
+
 export function decks() {
   const { native, target } = app.config;
-  const known = new Map(app.pairs.map((pair) => [`${pair.native}>${pair.target}`, pair]));
-  const key = `${native}>${target}`;
+  const known = new Map(app.pairs.map((pair) => [deckKey(pair), pair]));
+  const key = deckKey(app.config);
   known.set(key, {
     ...known.get(key),
     native,
     target,
     total: app.cards.length,
-    due: app.cards.filter((card) => card.isDue).length,
+    due: dueCount(),
   });
-  return [...known.values()].filter(
-    (pair) => (pair.total || 0) > 0 || (pair.native === native && pair.target === target),
-  );
+  return [...known.values()].filter((pair) => pair.total > 0 || isOpenDeck(pair));
 }
 
 function renderTopbar() {
   const { native, target } = app.config;
   const list = decks();
-  const taken = new Set(list.map((pair) => pair.target));
-  const due = app.cards.filter((card) => card.isDue).length;
-  const uiLangs = ['en', ...(app.uiLanguages || [])].filter((code, index, all) => all.indexOf(code) === index);
+  const due = dueCount();
+  const uiLangs = interfaceLanguages();
   const uiLang = uiLangs.includes(app.config.uiLang) ? app.config.uiLang : 'en';
   const row = (pair) => {
-    const open = pair.native === native && pair.target === target;
     const foot = pair.due ? t('{n} due', { n: pair.due }) : tn(pair.total || 0, 'card', 'cards');
-    return `<button role="menuitem" data-act="open-deck" data-value="${pair.native}>${pair.target}" ${open ? 'aria-current="true"' : ''}>
+    return `<button role="menuitem" data-act="open-deck" data-value="${deckKey(pair)}" ${isOpenDeck(pair) ? 'aria-current="true"' : ''}>
       <span class="code">${esc(pair.native)}<i>→</i>${esc(pair.target)}</span>
       <span class="lang">${esc(languageName(pair.target))}</span>
       <span class="n">${esc(foot)}</span>
@@ -576,7 +611,7 @@ function renderTopbar() {
       </div>
     </details>
     ${
-      (app.pairs || []).some((pair) => pair.total > 0 && !(pair.native === native && pair.target === target))
+      hasOtherDecks()
         ? `<button class="sync-btn" data-act="sync-open"
             title="${esc(t('Copy into {lang}', { lang: languageName(target) }))}">
             ${icon('arrows-clockwise', 'icon-sm icon')}<span>${esc(t('Sync'))}</span>
@@ -619,7 +654,7 @@ export function setTitle() {
   } else if (app.route === 'deck') {
     parts.push(`${t('Deck')} · ${app.config.native}→${app.config.target}`);
   } else {
-    const due = app.cards.filter((card) => card.isDue).length;
+    const due = dueCount();
     if (due) parts.push(t('{n} due', { n: due }));
   }
   document.title = parts.join(' — ');
@@ -690,20 +725,43 @@ export async function refresh() {
   render();
 }
 
+export function leaveDeck() {
+  app.category = '';
+  app.level = '';
+  app.session = null;
+  forgetDeck();
+}
+
+export async function openDeck(native, target) {
+  app.config = await api('/settings', { native, target });
+  leaveDeck();
+  await refresh();
+}
+
+const SAVE_DELAY_MS = 250;
+let unsaved = {};
+let waiting = [];
 let saveTimer;
-export async function saveSetting(key, value) {
+
+async function saveChanges() {
+  const [changes, callers] = [unsaved, waiting];
+  unsaved = {};
+  waiting = [];
+  let saved = true;
+  try {
+    app.config = { ...(await api('/settings', changes)), ...unsaved };
+    toast(t('Saved'));
+  } catch (error) {
+    saved = false;
+    toastError(error, t('Could not save'));
+  }
+  for (const answer of callers) answer(saved);
+}
+
+export function saveSetting(key, value) {
   app.config[key] = value;
+  unsaved[key] = value;
   clearTimeout(saveTimer);
-  return new Promise((resolve) => {
-    saveTimer = setTimeout(async () => {
-      try {
-        app.config = await api('/settings', { [key]: value });
-        toast(t('Saved'));
-        resolve(true);
-      } catch (error) {
-        toast(error.message || t('Could not save'), 'error');
-        resolve(false);
-      }
-    }, 250);
-  });
+  saveTimer = setTimeout(saveChanges, SAVE_DELAY_MS);
+  return new Promise((resolve) => waiting.push(resolve));
 }

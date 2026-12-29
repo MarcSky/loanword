@@ -10,31 +10,48 @@ import {
   app,
   byCategory,
   categoryChips,
+  deckKey,
   decks,
   emptyState,
   esc,
-  go,
+  hasOtherDecks,
   icon,
   inLevel,
+  isOpenDeck,
   languageName,
   levelChips,
+  load,
   meta,
   pct,
+  refresh,
   registerScreen,
   render,
   ringSvg,
   art,
+  segmented,
   summarize,
+  switchButton,
   t,
   tintOf,
   tn,
   toast,
+  toastError,
+  toggled,
   weekDots,
 } from './core.js';
 import { heatmap, meter } from './charts.js';
 import { kpi } from './analytics.js';
 import { greetingKey } from './shell.js';
 import { wordList } from './deck.js';
+
+function progressLine(label, { done = 0, total, batch, batches }) {
+  const finished = Math.min(done, total);
+  return `<span class="build-line">
+    <span>${esc(label)} <b>${finished} / ${total}</b>
+      ${batches > 1 ? `<i class="build-batch">${esc(t('batch {n} of {total}', { n: batch, total: batches }))}</i>` : ''}</span>
+    <span class="track"><i style="--p:${total ? (finished / total).toFixed(4) : 0}"></i></span>
+  </span>`;
+}
 
 function buildRow(row) {
   const lang = languageName(row.target);
@@ -46,35 +63,10 @@ function buildRow(row) {
     const records = tn(row.queued, 'captured record', 'captured records');
     return `<span>${esc(t('{lang}: {records} waiting to become cards.', { lang, records }))}</span>`;
   }
-  const total = row.total || row.queued;
-  const done = Math.min(row.done || 0, total);
-  return `<span class="build-line">
-    <span>${esc(t('{lang}: building your cards', { lang }))}
-      <b>${done} / ${total}</b>
-      ${
-        row.batches > 1
-          ? `<i class="build-batch">${esc(t('batch {n} of {total}', { n: row.batch, total: row.batches }))}</i>`
-          : ''
-      }</span>
-    <span class="track"><i style="--p:${total ? (done / total).toFixed(4) : 0}"></i></span>
-  </span>`;
+  return progressLine(t('{lang}: building your cards', { lang }), { ...row, total: row.total || row.queued });
 }
 
-function filingRow() {
-  const filing = app.filing;
-  if (!filing) return '';
-  const done = Math.min(filing.done || 0, filing.total || 0);
-  return `<span class="build-line">
-    <span>${esc(t('Filing your cards again'))} <b>${done} / ${filing.total}</b>
-      ${
-        filing.batches > 1
-          ? `<i class="build-batch">${esc(t('batch {n} of {total}', { n: filing.batch, total: filing.batches }))}</i>`
-          : ''
-      }</span>
-    <span class="track"><i style="--p:${filing.total ? (done / filing.total).toFixed(4) : 0}"></i></span>
-  </span>`;
-}
-
+const POLL_MS = 2000;
 const STARTING_POLLS = 10;
 
 const HINTS = {
@@ -88,7 +80,9 @@ function buildBanner() {
   const running = rows.some((row) => row.building) || !!app.filing || app.startingPolls > 0;
   return `<div class="banner">
     ${running ? '<span class="spinner" aria-hidden="true"></span>' : icon('cards-three', 'icon')}
-    <span class="build-rows">${rows.map(buildRow).join('')}${filingRow()}</span>
+    <span class="build-rows">${rows.map(buildRow).join('')}${
+      app.filing ? progressLine(t('Filing your cards again'), app.filing) : ''
+    }</span>
     ${
       running
         ? ''
@@ -101,15 +95,10 @@ function starterBanner() {
   const fresh = !app.config.field;
   if (app.cards.length && !fresh) return '';
   const offers = [];
-  if (app.starter && !app.cards.length) {
-    const others = app.pairs.filter(
-      (pair) => pair.total > 0 && !(pair.native === app.config.native && pair.target === app.config.target),
-    );
-    if (others.length) {
-      offers.push(`<button class="btn" data-act="sync-open">
-        ${icon('copy', 'icon-sm icon')} ${esc(t('Copy an existing deck into {lang}', { lang: languageName(app.config.target) }))}
-      </button>`);
-    }
+  if (app.starter && !app.cards.length && hasOtherDecks()) {
+    offers.push(`<button class="btn" data-act="sync-open">
+      ${icon('copy', 'icon-sm icon')} ${esc(t('Copy an existing deck into {lang}', { lang: languageName(app.config.target) }))}
+    </button>`);
   }
   if (fresh) {
     offers.push(`<button class="btn" data-act="topics-open">
@@ -134,24 +123,21 @@ const buildKey = () =>
 
 const idleNow = () => !app.queued && !app.building && !app.filing && !app.startingPolls;
 
+function stopWatching() {
+  clearInterval(app.buildPoll);
+  app.buildPoll = 0;
+}
+
 export function watchBuild() {
-  if (idleNow()) {
-    clearInterval(app.buildPoll);
-    app.buildPoll = 0;
-    return;
-  }
+  if (idleNow()) return stopWatching();
   if (app.buildPoll) return;
   app.buildPoll = setInterval(async () => {
     const before = buildKey();
-    const { load } = await import('./core.js');
     await load().catch(() => {});
     app.startingPolls = app.building || !app.queued ? 0 : Math.max(0, app.startingPolls - 1);
     if (buildKey() !== before) render();
-    if (idleNow()) {
-      clearInterval(app.buildPoll);
-      app.buildPoll = 0;
-    }
-  }, 2000);
+    if (idleNow()) stopWatching();
+  }, POLL_MS);
 }
 
 async function loadQueue() {
@@ -223,12 +209,12 @@ export function renderQueue() {
 }
 
 export function deckChips() {
-  const { native, target } = app.config;
   return decks()
     .map((pair) => {
-      const open = pair.native === native && pair.target === target;
+      const open = isOpenDeck(pair);
+      const key = deckKey(pair);
       return `<div class="deck-row" ${open ? 'data-open' : ''}>
-        <button class="deck-open" data-act="open-deck" data-value="${pair.native}>${pair.target}"
+        <button class="deck-open" data-act="open-deck" data-value="${key}"
           aria-pressed="${open}"
           aria-label="${esc(t('Study {lang} from {from}', { lang: languageName(pair.target), from: languageName(pair.native) }))}">
           <span class="code">${esc(pair.native)}<i>→</i>${esc(pair.target)}</span>
@@ -238,7 +224,7 @@ export function deckChips() {
           <span class="n">${esc(tn(pair.total || 0, 'card', 'cards'))}</span>
           ${open ? `<span class="tag" data-plain>${esc(t('open'))}</span>` : ''}
         </button>
-        <button class="star danger" data-act="deck-drop" data-value="${pair.native}>${pair.target}"
+        <button class="star danger" data-act="deck-drop" data-value="${key}"
           aria-label="${esc(t('Delete the {lang} deck', { lang: languageName(pair.target) }))}">
           ${icon('trash', 'icon-sm icon')}
         </button>
@@ -255,9 +241,11 @@ export function captureSwitches() {
       (code) => `<div class="capture-row">
         <span class="flag">${flagOf(code)}</span>
         <span class="capture-lang">${esc(languageName(code))}</span>
-        <button class="switch" role="switch" data-act="toggle-capture" data-value="${code}"
-          aria-checked="${capturing.has(code)}"
-          aria-label="${esc(t('Collect words for {lang}', { lang: languageName(code) }))}"></button>
+        ${switchButton(
+          t('Collect words for {lang}', { lang: languageName(code) }),
+          capturing.has(code),
+          `data-act="toggle-capture" data-value="${code}"`,
+        )}
       </div>`,
     )
     .join('');
@@ -269,10 +257,7 @@ const EMPTY_DECK_ART = {
 };
 
 function newDeckState() {
-  const elsewhere = app.pairs.filter(
-    (pair) => pair.target !== app.config.target || pair.native !== app.config.native,
-  );
-  const carried = elsewhere.reduce((sum, pair) => sum + pair.total, 0);
+  const carried = app.pairs.reduce((sum, pair) => sum + (isOpenDeck(pair) ? 0 : pair.total), 0);
 
   if (carried) {
     return emptyState({
@@ -367,7 +352,7 @@ function goalCard(stats) {
   const weekly = stats.weekly;
   const minutes = stats.minutes_today ?? 0;
   const goal = app.config.sessionMinutes || 10;
-  const days = weekly?.days ?? stats.streak ?? 0;
+  const days = weekly?.days ?? 0;
   const target = weekly?.goal ?? 7;
   return `<section class="panel goal-card">
     <div class="card-head">
@@ -453,17 +438,15 @@ function renderOverview() {
         <h1>${esc(t(greetingKey(new Date().getHours())))}${name ? `, ${esc(name)}` : ''}</h1>
         <p class="lede">${esc(t('One session closer to keeping them.'))}</p>
       </div>
-      <div class="segmented" role="group" aria-label="${esc(t('Study mode'))}">
-        ${['flashcards', 'learn']
-          .map(
-            (mode) => `<button data-act="study-mode" data-value="${mode}"
-              aria-pressed="${app.config.studyMode === mode}">
-              ${icon(mode === 'flashcards' ? 'cards-three' : 'brain', 'icon-sm icon')}
-              ${esc(t(MODE_LABEL[mode]))}
-            </button>`,
-          )
-          .join('')}
-      </div>
+      ${segmented(
+        t('Study mode'),
+        'study-mode',
+        app.config.studyMode,
+        ['flashcards', 'learn'].map((mode) => [
+          mode,
+          `${icon(mode === 'flashcards' ? 'cards-three' : 'brain', 'icon-sm icon')} ${esc(t(MODE_LABEL[mode]))}`,
+        ]),
+      )}
     </div>
 
     ${
@@ -487,7 +470,7 @@ function renderOverview() {
           </div>
           ${
             app.category
-              ? wordList([...scoped].sort((a, b) => Number(b.isDue) - Number(a.isDue) || a.mastery - b.mastery), { by: 'topic' })
+              ? wordList([...scoped].sort((a, b) => Number(b.isDue) - Number(a.isDue) || a.mastery - b.mastery))
               : `<div class="cat-grid">${shown.map(categoryTile).join('')}</div>`
           }
 
@@ -518,12 +501,12 @@ Object.assign(ACTIONS, {
     renderOverview();
   },
   'toggle-capture': async (value) => {
-    const { api, refresh } = await import('./core.js');
-    const paused = new Set(app.config.paused || []);
-    if (paused.has(value)) paused.delete(value);
-    else paused.add(value);
-    await api('/settings', { paused: [...paused] });
-    await refresh();
+    try {
+      await api('/settings', { paused: toggled(app.config.paused || [], value) });
+      await refresh();
+    } catch (error) {
+      toastError(error, t('Could not save'));
+    }
   },
   'build-now': () => {
     if (app.building || app.startingPolls > 0) return;
@@ -554,17 +537,16 @@ Object.assign(ACTIONS, {
       render();
       watchBuild();
     } catch (error) {
-      toast(error.message || t('Could not start the build'), 'error');
+      toastError(error, t('Could not start the build'));
     }
   },
   'start-alphabet': async () => {
-    const { api, refresh, toast } = await import('./core.js');
     try {
       const out = await api('/alphabet', {});
       toast(t('{n} letters queued — they arrive with the next build', { n: out.letters }));
       await refresh();
     } catch (error) {
-      toast(error.message || t('Could not queue the alphabet'), 'error');
+      toastError(error, t('Could not queue the alphabet'));
     }
   },
   'overview-level': (value) => {

@@ -127,6 +127,13 @@ test('the summary counts the open deck and never another one', () => {
   assert.equal(summary.due_new, 2, 'both unseen cards fit under the daily limit');
 });
 
+test('reviews per day name every day of the window, the empty ones too, for one deck only', () => {
+  const week = analytics.reviewsPerDay(DECK, 7);
+  assert.deepEqual(week.map((entry) => entry.day), [-6, -5, -4, -3, -2, -1, 0].map(day));
+  assert.deepEqual(week.map((entry) => entry.value), [2, 0, 0, 1, 1, 2, 4]);
+  assert.deepEqual(analytics.reviewsPerDay(OTHER, 1), [{ day: day(0), value: 1 }]);
+});
+
 test('the daily limit caps the new cards offered, not the reviews', () => {
   writeJson(paths.settings, { native: 'ru', target: 'en', dailyLimit: 3, weeklyGoal: 5 });
   const room = analytics.summary(DECK);

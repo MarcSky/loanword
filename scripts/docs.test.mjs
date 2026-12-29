@@ -47,17 +47,14 @@ test('every document is written in English', () => {
 
 test('the stop-lists are data, and every picker language has one', async () => {
   const { LANGUAGES } = await import('./languages.mjs');
-  const { scriptPattern } = await import('./lang.mjs');
+  const { scriptLetters } = await import('./lang.mjs');
   const offenders = [];
-  for (const { code, script } of LANGUAGES) {
+  for (const { code } of LANGUAGES) {
     const file = join(PLUGIN_ROOT, 'data', 'freq', `${code}.txt`);
     assert.ok(existsSync(file), `${code} is in the picker with no stop-list`);
     const words = readFileSync(file, 'utf8').split('\n').filter(Boolean);
     assert.ok(words.length >= 300, `${code} has only ${words.length} entries`);
-    const pattern = scriptPattern(script);
-    const stray = words.filter(
-      (word) => /\p{L}/u.test(word) && ![...word].some((letter) => pattern.test(letter)),
-    );
+    const stray = words.filter((word) => /\p{L}/u.test(word) && !scriptLetters(word, code));
     if (stray.length) offenders.push(`${code}: ${stray.slice(0, 5).join(' ')}`);
   }
   assert.deepEqual(offenders, [], 'a stop-list holds only words written in its own script');

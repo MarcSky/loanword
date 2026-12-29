@@ -242,6 +242,174 @@ test('dropping a deck forgets what was loaded about it', async () => {
   assert.equal(core.app.duplicates, null);
 });
 
+const answering = async (reply, work) => {
+  const before = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (path, options = {}) => {
+    calls.push({ path, body: options.body ? JSON.parse(options.body) : null });
+    return { ok: true, json: async () => reply(path, options) };
+  };
+  try {
+    await work(calls);
+  } finally {
+    globalThis.fetch = before;
+  }
+};
+
+const stateReply = (path) =>
+  path === '/state'
+    ? { cards: core.app.cards, pairs: core.app.pairs, stats: core.app.stats, config: core.app.config, targets: core.app.targets, ability: core.app.ability }
+    : { ...core.app.config };
+
+test('opening another deck forgets the numbers and the repeats of the last one', async () => {
+  core.app.duplicates = { groups: [] };
+  core.app.analytics.data = { summary: { total: 99 } };
+  await answering(stateReply, () => core.ACTIONS['open-deck']('ru>de'));
+  assert.equal(core.app.analytics.data, null, 'the analytics of one deck are never shown over another');
+  assert.equal(core.app.duplicates, null);
+});
+
+test('dropping the open deck ends its session, dropping another one leaves it running', async () => {
+  const session = { queue: [], index: 0 };
+  core.app.session = session;
+  core.app.dropping = { native: 'ru', target: 'sv', total: 2, busy: false };
+  await answering(stateReply, () => core.ACTIONS['deck-drop-confirm']());
+  assert.equal(core.app.session, session);
+
+  core.app.route = 'settings';
+  core.app.dropping = { native: core.app.config.native, target: core.app.config.target, total: 1, busy: false };
+  await answering(stateReply, () => core.ACTIONS['deck-drop-confirm']());
+  assert.equal(core.app.session, null, 'no card of a deleted deck is asked about');
+});
+
+test('an edited card is the one every screen finds afterwards, and it is found by its new words', () => {
+  core.app.cards = [CARD, { ...CARD, id: 'card-2', front: 'ship it' }];
+  assert.equal(core.cardById('card-2').front, 'ship it');
+  core.replaceCard({ id: 'card-2', front: 'ship it today', back: 'выкатить', example: '', keywords: ['release'], starred: true });
+  const edited = core.cardById('card-2');
+  assert.equal(edited.front, 'ship it today');
+  assert.equal(edited.cefr, 'B1', 'what the edit did not touch is kept');
+  assert.equal(edited.isFavorite, true);
+  assert.match(edited.haystack, /ship it today выкатить {2}release/);
+  core.dropCard('card-2');
+  assert.equal(core.cardById('card-2'), null);
+  core.app.cards = [CARD];
+});
+
+test('a big deck draws its first rows at once and the rest as they are reached, without losing the place', () => {
+  let reachEnd = null;
+  let watching = 0;
+  globalThis.IntersectionObserver = class {
+    constructor(seen) {
+      reachEnd = () => seen([{ isIntersecting: true }]);
+    }
+    observe() {
+      watching += 1;
+    }
+    disconnect() {
+      watching = 0;
+    }
+  };
+  const added = [];
+  document.querySelector('#page-deck [data-rows]').insertAdjacentHTML = (_, html) => added.push(html);
+  const rows = (html) => (html.match(/<tr style/g) || []).length;
+  const page = () => rows(document.querySelector('#page-deck').innerHTML);
+
+  core.app.cards = Array.from({ length: 250 }, (_, index) => ({ ...CARD, id: `card-${index}`, front: `word ${index}` }));
+  core.app.deck.view = 'list';
+  core.app.route = 'deck';
+  core.render();
+  assert.equal(page(), 100);
+  reachEnd();
+  assert.equal(rows(added[0]), 100);
+  core.render();
+  assert.equal(page(), 200, 'starring a card far down does not throw the learner back to the top');
+  reachEnd();
+  assert.equal(rows(added[1]), 50, 'the last rows');
+  assert.equal(watching, 0, 'and then there is nothing left to wait for');
+
+  core.app.deck.query = 'migration';
+  core.render();
+  assert.equal(page(), 100, 'a new search starts from the top again');
+  core.app.deck.query = '';
+  core.app.cards = [CARD];
+  core.render();
+  assert.equal(page(), 1);
+});
+
+test('leaving the sorting after the last card shows a card, not an empty page', () => {
+  core.app.cards = [CARD, { ...CARD, id: 'card-2', front: 'ship it' }];
+  core.app.practice = null;
+  core.app.route = 'practice';
+  core.render();
+  const run = core.app.practice.cards;
+  Object.assign(run, { sorting: true, index: run.order.length });
+  core.ACTIONS['sort-toggle']();
+  assert.equal(run.sorting, false);
+  assert.equal(run.index, 1);
+  core.ACTIONS['card-next']();
+  assert.equal(run.index, 1, 'the last card has no next one');
+  core.ACTIONS['card-prev']();
+  core.ACTIONS['card-prev']();
+  assert.equal(run.index, 0);
+  core.app.cards = [CARD];
+  core.app.practice = null;
+});
+
+test('the sample charts of an empty deck hold a number for every category, however many are on', () => {
+  const kept = core.app.config.categories;
+  core.app.config.categories = ['engineering', 'process', 'collaboration', 'product', 'career', 'devops', 'data', 'design', 'security'];
+  core.app.cards = [];
+  core.app.route = 'analytics';
+  core.render();
+  const page = document.querySelector('#page-analytics').innerHTML;
+  assert.match(page, /demo-note/);
+  assert.doesNotMatch(page, /undefined|NaN/);
+  core.app.config.categories = kept;
+  core.app.cards = [CARD];
+});
+
+test('the shared controls say which choice is on, by name', () => {
+  const group = core.segmented('Days', 'set-goal', 3, [[2, '2'], [3, '<i></i>', 'three "3"']]);
+  assert.match(group, /data-value="2" aria-pressed="false"/);
+  assert.match(group, /data-value="3" aria-pressed="true"\s+title="three &quot;3&quot;"/);
+  assert.match(core.switchButton('Peek', 1, 'data-setting="peek"'), /role="switch" data-setting="peek" aria-checked="true" aria-label="Peek"/);
+  assert.deepEqual(core.toggled(['a', 'b'], 'a'), ['b']);
+  assert.deepEqual(core.toggled(['b'], 'a'), ['b', 'a']);
+});
+
+test('a day is named by the calendar on the wall, forwards and backwards', () => {
+  const now = new Date();
+  assert.equal(core.dayString(), now.toLocaleDateString('sv-SE'));
+  now.setDate(now.getDate() - 40);
+  assert.equal(core.dayString(-40), now.toLocaleDateString('sv-SE'));
+});
+
+test('two settings changed in one breath are both saved, and both callers hear about it', async () => {
+  await answering(stateReply, async (calls) => {
+    const saved = await Promise.race([
+      Promise.all([core.saveSetting('weeklyGoal', 3), core.saveSetting('sessionMinutes', 15)]),
+      new Promise((resolve) => setTimeout(() => resolve('one of them never answered'), 1000)),
+    ]);
+    assert.deepEqual(saved, [true, true]);
+    const sent = Object.assign({}, ...calls.filter((call) => call.path === '/settings').map((call) => call.body));
+    assert.deepEqual(sent, { weeklyGoal: 3, sessionMinutes: 15 });
+  });
+  core.app.config.weeklyGoal = 5;
+  core.app.config.sessionMinutes = 10;
+});
+
+test('the cards can be filed again from the settings screen, with no dialog open', async () => {
+  core.app.topics = null;
+  await answering(
+    () => ({ ok: true, started: false }),
+    async (calls) => {
+      await core.ACTIONS['topics-rebuild']();
+      assert.deepEqual(calls.map((call) => call.path), ['/categories/rebuild']);
+    },
+  );
+});
+
 test('the key dialog hides what is typed until the eye is clicked', async () => {
   core.app.config.apiKey = '';
   await core.ACTIONS['apikey-toggle']();
@@ -262,7 +430,7 @@ test('the key the learner types never reaches the state the page renders from', 
   const masked = `${key.slice(0, 10)}…${key.slice(-4)}`;
   const before = globalThis.fetch;
   let sent = null;
-  globalThis.fetch = async (path, options) => {
+  globalThis.fetch = async (_, options) => {
     sent = JSON.parse(options.body);
     return { ok: true, json: async () => ({ ...core.app.config, apiKey: masked }) };
   };
@@ -316,6 +484,56 @@ test('the table sorts by the day a card was added, by level, and by first letter
   core.app.cards = [CARD];
   core.app.deck.sort = 'front';
   core.app.deck.dir = 'asc';
+});
+
+test('a checked sentence shows its marks and its lesson, and nothing in it is markup', async () => {
+  const { markedSentence, newWriting } = await import('../ui/writing.js');
+  const fix = { at: 3, wrong: 'recieve', right: 'receive', rule: 'ie или ei', lesson: 'после c пишется ei', example: 'I receive mail.' };
+  assert.equal(markedSentence('We recieve <b>', [fix]), 'We <del>recieve</del> <ins>receive</ins> &lt;b&gt;');
+
+  core.app.cards = [CARD, { ...CARD, id: 'card-2', front: 'ship it' }];
+  core.app.route = 'practice';
+  core.render();
+  core.app.practice.tab = 'write';
+  core.render();
+  const page = () => document.querySelector('#page-practice').innerHTML;
+  assert.match(page(), /data-produce="practice"/);
+  assert.match(page(), /ship it/, 'the words to use are on the page');
+
+  core.app.practice.write = { ...newWriting(['ship it']), done: { sentence: 'We recieve', line: 'Хорошо', used: [], fixes: [fix], clean: false } };
+  core.render();
+  assert.match(page(), /после c пишется ei/);
+  assert.doesNotMatch(page(), /Not a single mistake/);
+  core.ACTIONS['writing-edit']('practice');
+  assert.match(page(), />We recieve<\/textarea>/, 'the learner can mend their own sentence');
+
+  core.app.config.produce = false;
+  core.render();
+  assert.doesNotMatch(page(), /data-value="write"/, 'switched off in the settings, gone from Practice');
+  core.app.config.produce = true;
+  core.app.cards = [CARD];
+});
+
+test('Enter sends the sentence instead of leaving the summary, and never while a word is being composed', async () => {
+  const { writingKeys } = await import('../ui/writing.js');
+  let sent = 0;
+  const target = { name: 'sentence', closest: () => ({}), form: { requestSubmit: () => sent++ } };
+  const press = (more) => writingKeys({ key: 'Enter', target, preventDefault() {}, ...more });
+  assert.equal(press({}), true);
+  assert.equal(sent, 1);
+  press({ shiftKey: true });
+  press({ isComposing: true });
+  assert.equal(sent, 1);
+  assert.equal(writingKeys({ key: 'Escape', target }), false, 'Escape still leaves');
+});
+
+test('a category picked from the catalogue has a chart hue, one no shown category wears', async () => {
+  const { categoryColor } = await import('../ui/analytics.js');
+  const shown = ['engineering', 'phrasing', 'connectors', 'everyday', 'devops', 'data'];
+  const hues = shown.map((key) => categoryColor(key, shown));
+  assert.ok(hues.every(Boolean), 'no slice is drawn without a colour');
+  assert.equal(new Set(hues).size, shown.length);
+  assert.ok(categoryColor('seo', []), 'and one nobody lists still gets one');
 });
 
 test('every view of the deck says when a card was added', () => {

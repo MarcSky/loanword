@@ -8,6 +8,7 @@ import {
   applyTheme,
   esc,
   go,
+  isTyping,
   load,
   loadLanguage,
   modal,
@@ -15,12 +16,12 @@ import {
   readAnalyticsHash,
   render,
   saveSetting,
+  setRail,
   t,
 } from './core.js';
 import { bindTips, hideTip } from './charts.js';
 import { RANGES, numberField } from './limits.js';
 import { railOpen, railState } from './shell.js';
-import { setRail } from './core.js';
 
 const storedRail = (() => {
   try {
@@ -30,16 +31,11 @@ const storedRail = (() => {
   }
 })();
 document.documentElement.dataset.rail = railState(railOpen(innerWidth, storedRail));
-import './overview.js';
-import './deck.js';
-import './study.js';
-import './practice.js';
-import './analytics.js';
 import './settings.js';
 import { renderDeck } from './deck.js';
 import { studyKeys } from './study.js';
 import { practiceKeys } from './practice.js';
-import { loadAnalytics } from './analytics.js';
+import { writingKeys } from './writing.js';
 import { watchBuild } from './overview.js';
 
 function renderShortcuts() {
@@ -53,8 +49,21 @@ function renderShortcuts() {
     .join('');
 }
 
+async function changeInterfaceLanguage(code) {
+  await saveSetting('uiLang', code);
+  await loadLanguage();
+  renderShortcuts();
+  render();
+}
+
+function openHashRoute() {
+  const [route] = location.hash.replace(/^#\/?/, '').split('?');
+  app.route = RENDER[route] ? route : 'overview';
+  if (app.route === 'analytics') readAnalyticsHash(location.hash);
+}
+
 Object.assign(ACTIONS, {
-  go: (value) => go(value),
+  go,
   shortcuts: () => $('#shortcuts').showModal(),
   'close-shortcuts': () => $('#shortcuts').close(),
   rail: () => setRail(document.documentElement.dataset.rail === 'closed'),
@@ -62,10 +71,7 @@ Object.assign(ACTIONS, {
     const menu = $('#ui-switcher');
     if (menu) menu.open = false;
     if ((app.config.uiLang || 'en') === code) return;
-    await saveSetting('uiLang', code);
-    await loadLanguage();
-    renderShortcuts();
-    render();
+    await changeInterfaceLanguage(code);
   },
   drawer: () => {
     $('#drawer').open = true;
@@ -127,21 +133,8 @@ function commitSetting(field, settle) {
     value = shown.value;
   }
   if (value === undefined || value === app.config[key]) return;
-  saveSetting(key, value).then(async () => {
-    if (key === 'uiLang') {
-      await loadLanguage();
-      renderShortcuts();
-      render();
-      return;
-    }
-    if (key === 'native' || key === 'target') {
-      app.category = '';
-      app.level = '';
-      app.session = null;
-      const { refresh } = await import('./core.js');
-      await refresh();
-    }
-  });
+  if (key === 'uiLang') changeInterfaceLanguage(value);
+  else saveSetting(key, value);
 }
 
 document.addEventListener('click', async (event) => {
@@ -154,7 +147,8 @@ document.addEventListener('click', async (event) => {
 });
 
 addEventListener('keydown', (event) => {
-  const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName);
+  if (writingKeys(event)) return;
+  const typing = isTyping(event);
 
   if ((event.key === 'Enter' || event.key === ' ') && !typing) {
     const row = event.target.closest?.('[role="button"][data-act]');
@@ -192,17 +186,8 @@ addEventListener('keydown', (event) => {
   if (index >= 1 && index <= ROUTES.length) go(ROUTES[index - 1].id);
 });
 
-addEventListener('hashchange', async () => {
-  const hash = location.hash.replace(/^#\/?/, '');
-  const [route] = hash.split('?');
-  app.route = RENDER[route] ? route : 'overview';
-  if (app.route === 'analytics') {
-    readAnalyticsHash(location.hash);
-    if (!app.analytics.data && !app.analytics.loading) {
-      render();
-      await loadAnalytics();
-    }
-  }
+addEventListener('hashchange', () => {
+  openHashRoute();
   render();
 });
 
@@ -223,16 +208,9 @@ try {
   await loadLanguage();
   renderShortcuts();
   await load();
-  const hash = location.hash.replace(/^#\/?/, '');
-  const [route] = hash.split('?');
-  app.route = RENDER[route] ? route : 'overview';
-  if (app.route === 'analytics') readAnalyticsHash(location.hash);
+  openHashRoute();
   render();
   watchBuild();
-  if (app.route === 'analytics') {
-    await loadAnalytics();
-    render();
-  }
 } catch {
   offline();
 }

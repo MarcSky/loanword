@@ -19,7 +19,7 @@ const {
   STARTER_LEVELS,
 } =
   await import('./clone.mjs');
-const { cardId, commit, config, queueFile, readJsonl, saveSettings } = await import('./store.mjs');
+const { cardId, commit, queueFile, readJsonl, saveSettings } = await import('./store.mjs');
 
 saveSettings({ native: 'ru', target: 'en' });
 

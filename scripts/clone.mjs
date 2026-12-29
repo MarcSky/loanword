@@ -1,5 +1,3 @@
-#!/usr/bin/env node
-
 import * as db from './db.mjs';
 import {
   CATEGORIES,
@@ -119,31 +117,4 @@ export function planClone({ native, from, to, categories = [], levels = [] } = {
     duplicates: fresh.length - wanted.length,
     pending: readJsonl(queueFile(to)).length,
   };
-}
-
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const argv = process.argv.slice(2);
-  const flag = (name) => (argv.find((arg) => arg.startsWith(`--${name}=`)) || '').split('=')[1] || '';
-  const list = (name) => flag(name).split(',').filter(Boolean);
-  const { ensureMigrated } = await import('./migrate.mjs');
-  ensureMigrated();
-  try {
-    console.log(
-      JSON.stringify(
-        planClone({
-          native: flag('native'),
-          from: flag('from'),
-          to: flag('to'),
-          categories: list('category'),
-          levels: list('level'),
-        }),
-        null,
-        2,
-      ),
-    );
-  } catch (error) {
-    console.error(error.message);
-    process.exitCode = 1;
-  }
-  db.close();
 }

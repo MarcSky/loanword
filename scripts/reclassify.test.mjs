@@ -8,10 +8,10 @@ const DATA = mkdtempSync(join(tmpdir(), 'loanword-filing-'));
 process.env.CLAUDE_PLUGIN_DATA = DATA;
 process.env.LOANWORD_NO_BUILD = '1';
 
-const { BATCH_CARDS, acceptedFilings, busy, progressFile, promptFor, readProgress, rebuildInBackground } =
+const { BATCH_CARDS, acceptedFilings, busy, promptFor, readProgress, rebuildInBackground } =
   await import('./reclassify.mjs');
 const { jsonArray } = await import('./build.mjs');
-const { writeJson } = await import('./store.mjs');
+const { paths, writeJson } = await import('./store.mjs');
 
 const CARDS = [
   { id: 'aaaaaaaa01', front: 'roll back', back: 'откатить', example: 'Roll it back.', category: 'everyday' },
@@ -90,11 +90,11 @@ test('a rebuild reports how far it has got, and stands down while one is running
   assert.equal(busy(), false);
   assert.equal(readProgress(), null);
 
-  writeJson(progressFile(), { total: 187, done: 60, batch: 1, batches: 4, startedAt: 'now' });
+  writeJson(paths.filingProgress, { total: 187, done: 60, batch: 1, batches: 4, startedAt: 'now' });
   assert.equal(readProgress().total, 187);
   assert.equal(readProgress().done, 60);
 
-  rmSync(progressFile(), { force: true });
+  rmSync(paths.filingProgress, { force: true });
   assert.equal(readProgress(), null, 'a finished rebuild leaves nothing behind');
   assert.equal(rebuildInBackground(), false, 'and it never spawns while builds are switched off');
 });

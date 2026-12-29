@@ -54,8 +54,6 @@ export const codeOf = (value) => String(value || '').toLowerCase().slice(0, 2);
 
 export const languageOf = (value) => BY_CODE.get(codeOf(value)) || null;
 
-export const isKnownLanguage = (value) => BY_CODE.has(codeOf(value));
-
 const PICKABLE = new Set(LANGUAGES.map((entry) => entry.code));
 
 export const isPickable = (value) => PICKABLE.has(codeOf(value));

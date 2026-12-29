@@ -6,7 +6,6 @@ import {
   LANGUAGES,
   NAME_PAIRS,
   codeOf,
-  isKnownLanguage,
   isPickable,
   isRtl,
   isUnspaced,
@@ -74,17 +73,16 @@ test('right-to-left covers the languages that need it, including the five added'
 
 test('the five extra codes are known for direction, but never offered as decks', () => {
   for (const code of ['ps', 'sd', 'ug', 'yi', 'ku']) {
-    assert.ok(isKnownLanguage(code), `${code} must resolve to a script and a direction`);
+    assert.ok(languageOf(code), `${code} must resolve to a script and a direction`);
     assert.ok(!isPickable(code), `${code} has no stop-list, so it cannot be a deck`);
   }
   for (const code of CODES) assert.ok(isPickable(code));
 });
 
 test('an unknown code is unknown, not silently Latin-named', () => {
-  assert.equal(isKnownLanguage('en'), true);
-  assert.equal(isKnownLanguage('xx'), false);
-  assert.equal(isKnownLanguage(''), false);
-  assert.equal(isKnownLanguage(null), false);
+  assert.equal(languageOf('en').code, 'en');
+  assert.equal(languageOf(''), null);
+  assert.equal(languageOf(null), null);
   assert.equal(languageOf('xx'), null);
   assert.equal(languageName('xx'), 'XX');
   assert.equal(languageName('ka'), 'ქართული');

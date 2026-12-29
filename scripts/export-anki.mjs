@@ -2,6 +2,7 @@
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { isMain } from './cli.mjs';
 import { config, loadCards, paths } from './store.mjs';
 import { close } from './db.mjs';
 import { ensureMigrated } from './migrate.mjs';
@@ -52,7 +53,7 @@ export function writeCsv(csv, file = paths.exportCsv) {
   return file;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   ensureMigrated();
   const csv = toCsv(loadCards());
   const file = writeCsv(csv);

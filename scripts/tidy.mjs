@@ -1,5 +1,3 @@
-#!/usr/bin/env node
-
 import { readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA, paths } from './store-paths.mjs';
@@ -53,10 +51,4 @@ export function tidy({ remove = false, data = DATA } = {}) {
     bytes: found.reduce((sum, entry) => sum + entry.bytes, 0),
     entries: found,
   };
-}
-
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const result = tidy({ remove: process.argv.includes('--remove') });
-  console.log(JSON.stringify(result, null, 2));
-  if (!result.removed && result.count) console.log('\nNothing was removed. Run again with --remove.');
 }

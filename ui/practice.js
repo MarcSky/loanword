@@ -6,40 +6,44 @@ import {
   app,
   bindSwipe,
   cardById,
+  dayString,
+  deckKey,
   emptyState,
   esc,
   flyCard,
   go,
   icon,
+  isTyping,
   langAttrs,
+  languageName,
   categoryKeys,
   meta,
-  pct,
   reducedMotion,
   registerScreen,
   ring,
+  starButton,
+  switchButton,
   t,
   tintOf,
   tn,
   toast,
+  toastError,
 } from './core.js';
 import { checkTyped } from './answer.js';
 import { buildChoices, frontOf } from './quiz.js';
 import { shuffle } from './plan.js';
 import { sayButton, speak } from './speak.js';
+import { newWriting, writingBlock } from './writing.js';
 import { MAX_CHARS, clampInt } from './limits.js';
 import { chapterKey, inChapter, namedChapters, titleOf } from './chapters.js';
 import { ANSWER_WITH, DEFAULT_COUNT, TYPES, buildTest, eligibleCards, isAnswered, scoreTest, sortCounts } from './exam.js';
 
 const TESTED_KEY = 'loanword.tested';
 
-const openDeck = () => `${app.config.native}>${app.config.target}`;
-const today = () => new Date().toISOString().slice(0, 10);
-
 function testedToday() {
   try {
     const stored = JSON.parse(localStorage.getItem(TESTED_KEY) || '{}');
-    return stored.day === today() && stored.deck === openDeck() && Array.isArray(stored.ids) ? stored.ids : [];
+    return stored.day === dayString() && stored.deck === deckKey(app.config) && Array.isArray(stored.ids) ? stored.ids : [];
   } catch {
     return [];
   }
@@ -50,7 +54,7 @@ function rememberTested(ids, pool) {
   try {
     localStorage.setItem(
       TESTED_KEY,
-      JSON.stringify({ day: today(), deck: openDeck(), ids: seen.length >= pool ? [] : seen }),
+      JSON.stringify({ day: dayString(), deck: deckKey(app.config), ids: seen.length >= pool ? [] : seen }),
     );
   } catch {}
 }
@@ -59,22 +63,29 @@ const TABS = [
   ['cards', 'Flashcards', 'cards-three'],
   ['learn', 'Learn mode', 'brain'],
   ['test', 'Test', 'exam'],
+  ['write', 'Write', 'pencil-simple'],
 ];
+
+const WRITING_WORDS = 3;
+
+const openTabs = () => TABS.filter(([key]) => key !== 'write' || app.config.produce !== false);
 
 const KIND_LABEL = { tf: 'True or false', mc: 'Multiple choice', match: 'Matching', written: 'Written' };
 const ANSWER_LABEL = { term: 'Term', definition: 'Definition', both: 'Both' };
 const CORRECT_MS = 700;
 
-const deckKey = () => `${app.config.native}>${app.config.target}`;
+const practicePage = () => $('#page-practice');
 
 const practice = () => {
-  if (!app.practice || app.practice.deck !== deckKey()) {
+  const deck = deckKey(app.config);
+  if (app.practice?.deck !== deck) {
     app.practice = {
-      deck: deckKey(),
+      deck,
       tab: app.practice?.tab || 'cards',
       cards: null,
       learn: null,
       test: null,
+      write: null,
       chapter: app.practice?.chapter || '',
       testConfig: { count: DEFAULT_COUNT, answerWith: 'both', types: ['mc'] },
     };
@@ -124,7 +135,7 @@ function chapterPicker() {
 function tabs(active) {
   return `<div class="practice-bar">
     <div class="segmented practice-tabs" role="tablist">
-      ${TABS.map(
+      ${openTabs().map(
         ([key, label, ic]) => `<button role="tab" data-act="practice-tab" data-value="${key}" aria-pressed="${active === key}" aria-selected="${active === key}">
           ${icon(ic, 'icon-sm icon')} ${esc(t(label))}
         </button>`,
@@ -152,11 +163,9 @@ function deckRun() {
     state.cards = {
       deck: state.deck,
       order: scopedCards().map((card) => card.id),
-      index: 0,
+      ...unsorted(),
       flipped: false,
       sorting: false,
-      verdicts: {},
-      history: [],
     };
   }
   state.cards.order = state.cards.order.filter((id) => cardById(id));
@@ -174,10 +183,7 @@ function cardFace(card, run) {
           ${card.cefr ? `<span class="level">${esc(card.cefr)}</span>` : ''}
           <span class="flip-tools">
             ${sayButton(card)}
-            <button class="star" data-act="favorite" data-value="${card.id}" aria-pressed="${!!card.isFavorite}"
-              aria-label="${esc(card.isFavorite ? t('Remove from favourites') : t('Add to favourites'))}">
-              ${icon(card.isFavorite ? 'star-fill' : 'star', 'icon-sm icon')}
-            </button>
+            ${starButton(card)}
           </span>
         </div>
         <div class="flip-body">
@@ -198,11 +204,13 @@ function cardFace(card, run) {
   </article>`;
 }
 
+const scoreRing = (value) => ring(value, { size: 96, hole: 'var(--panel)' });
+
 function sortSummary(run) {
   const { known, learning } = sortCounts(run.verdicts);
   const learningIds = run.order.filter((id) => run.verdicts[id] === false);
   return `<div class="practice-done enter">
-    ${ring(run.order.length ? known / run.order.length : 0, { size: 96, label: pct(run.order.length ? known / run.order.length : 0), hole: 'var(--panel)' })}
+    ${scoreRing(run.order.length ? known / run.order.length : 0)}
     <h2>${esc(learning ? t('Sorted. {n} still to learn.', { n: learning }) : t('All of them known'))}</h2>
     <div class="summary-stats">
       <div><span class="n" style="color:var(--mint-ink)">${known}</span><span class="l">${esc(t('know'))}</span></div>
@@ -266,6 +274,20 @@ function renderCards(page) {
   if (run.sorting) bindSwipe(page.querySelector('.flip'), (rating) => verdict(rating === 3));
 }
 
+const unsorted = () => ({ index: 0, verdicts: {}, history: [] });
+
+function changeRun(change) {
+  const run = deckRun();
+  Object.assign(run, { flipped: false, ...change(run) });
+  renderCards(practicePage());
+}
+
+function turnCard(step) {
+  const run = deckRun();
+  const index = run.index + step;
+  if (index >= 0 && index < run.order.length) changeRun(() => ({ index }));
+}
+
 async function verdict(known) {
   const run = deckRun();
   const id = run.order[run.index];
@@ -277,7 +299,7 @@ async function verdict(known) {
     await api('/known', { id, on: known });
   } catch (error) {
     run.busy = false;
-    return toast(error.message || t('Could not save that'), 'error');
+    return toastError(error, t('Could not save that'));
   }
   run.history.push({ id, prev: !!card.isKnown, index: run.index });
   run.verdicts[id] = known;
@@ -285,7 +307,7 @@ async function verdict(known) {
   run.index++;
   run.flipped = false;
   run.busy = false;
-  setTimeout(() => renderCards($('#page-practice')), reducedMotion() ? 0 : FLY_MS * 0.6);
+  setTimeout(() => renderCards(practicePage()), reducedMotion() ? 0 : FLY_MS * 0.6);
 }
 
 async function undoVerdict() {
@@ -297,13 +319,11 @@ async function undoVerdict() {
     await api('/known', { id: last.id, on: last.prev });
   } catch (error) {
     run.history.push(last);
-    return toast(error.message || t('Could not save that'), 'error');
+    return toastError(error, t('Could not save that'));
   }
   if (card) card.isKnown = last.prev;
   delete run.verdicts[last.id];
-  run.index = last.index;
-  run.flipped = false;
-  renderCards($('#page-practice'));
+  changeRun(() => ({ index: last.index }));
 }
 
 function learnRun() {
@@ -341,7 +361,7 @@ function renderLearn(page) {
     const asked = run.right + run.wrong;
     const accuracy = asked ? run.right / asked : 0;
     page.innerHTML = `${tabs('learn')}<div class="stage"><div class="practice-done enter">
-      ${ring(accuracy, { size: 96, label: pct(accuracy), hole: 'var(--panel)' })}
+      ${scoreRing(accuracy)}
       <h2>${esc(t('Round done'))}</h2>
       <div class="summary-stats">
         <div><span class="n" style="color:var(--mint-ink)">${run.right}</span><span class="l">${esc(t('right'))}</span></div>
@@ -355,9 +375,7 @@ function renderLearn(page) {
     </div></div>`;
     return;
   }
-  if (!run.choices) {
-    run.choices = buildChoices(card, app.cards, shuffle, frontOf);
-  }
+  run.choices ||= buildChoices(card, app.cards, shuffle, frontOf);
   const answered = run.answered;
   const skipped = leftOut();
   page.innerHTML = `${tabs('learn')}
@@ -408,7 +426,7 @@ async function learnChoose(picked) {
     run.wrong++;
     run.queue.push(card.id);
   }
-  renderLearn($('#page-practice'));
+  renderLearn(practicePage());
   if (app.config.speech !== 'off') speak(card.front, app.config.target);
   run.busy = true;
   try {
@@ -416,7 +434,7 @@ async function learnChoose(picked) {
     card.isNew = false;
   } catch {}
   run.busy = false;
-  if (correct) setTimeout(() => learnContinue(), CORRECT_MS);
+  if (correct) setTimeout(learnContinue, CORRECT_MS);
 }
 
 function learnContinue() {
@@ -425,7 +443,7 @@ function learnContinue() {
   run.index++;
   run.answered = null;
   run.choices = null;
-  if (app.route === 'practice' && practice().tab === 'learn') renderLearn($('#page-practice'));
+  if (app.route === 'practice' && practice().tab === 'learn') renderLearn(practicePage());
 }
 
 function testSettings(page) {
@@ -448,7 +466,7 @@ function testSettings(page) {
       <hr class="exam-hr">
       ${TYPES.map(
         (kind) => `<div class="exam-row"><span>${esc(t(KIND_LABEL[kind]))}</span>
-          <button class="switch" role="switch" data-act="test-type" data-value="${kind}" aria-checked="${cfg.types.includes(kind)}" aria-label="${esc(t(KIND_LABEL[kind]))}"></button></div>`,
+          ${switchButton(t(KIND_LABEL[kind]), cfg.types.includes(kind), `data-act="test-type" data-value="${kind}"`)}</div>`,
       ).join('')}
       <div class="exam-start">
         <button class="btn btn-primary" data-act="test-start" ${cfg.types.length ? '' : 'disabled'}>${icon('play', 'icon-sm icon')} ${esc(t('Start test'))}</button>
@@ -537,7 +555,7 @@ function renderTest(page) {
     ${
       score
         ? `<div class="practice-done enter panel exam-result">
-            ${ring(score.accuracy, { size: 96, label: pct(score.accuracy), hole: 'var(--panel)' })}
+            ${scoreRing(score.accuracy)}
             <h2>${esc(score.accuracy >= 0.9 ? t('Excellent') : score.accuracy >= 0.6 ? t('Good work') : t('Keep at it'))}</h2>
             <p class="lede">${esc(t('{n} of {total} right', { n: score.earned, total: score.total }))}</p>
             <div class="grades">
@@ -583,25 +601,45 @@ function submitTest(force = false) {
   $('#exam-skipped')?.close();
   const check = (typed, answer) => checkTyped(typed, answer, [], app.config.target).correct;
   run.score = scoreTest(run.questions, run.answers, check);
-  renderTest($('#page-practice'));
+  renderTest(practicePage());
   $('#main')?.scrollTo?.({ top: 0 });
 }
 
+const wordsToWrite = () => {
+  const fresh = shuffle(scopedCards());
+  return [...fresh.filter((card) => !card.isNew), ...fresh.filter((card) => card.isNew)]
+    .slice(0, WRITING_WORDS)
+    .map((card) => card.front);
+};
+
+function renderWrite(page) {
+  if (scopedCards().length < 2) return (page.innerHTML = tabs('write') + nothingHere());
+  const state = practice();
+  state.write ||= newWriting(wordsToWrite());
+  const others = `<button class="btn btn-quiet" type="button" data-act="write-words">${icon('shuffle', 'icon-sm icon')} ${esc(t('Other words'))}</button>`;
+  page.innerHTML = `${tabs('write')}
+    <section class="panel write-panel">
+      <h2>${esc(t('Write a sentence, get a lesson'))}</h2>
+      <p class="lede">${esc(t('Mistakes are explained in {lang}, one small rule at a time.', { lang: languageName(app.config.native) }))}</p>
+      ${writingBlock('practice', state.write, others)}
+    </section>`;
+}
+
 function renderPractice() {
-  const page = $('#page-practice');
+  const page = practicePage();
   const wanted = new URLSearchParams(location.hash.split('?')[1] || '').get('tab');
-  if (TABS.some(([key]) => key === wanted)) practice().tab = wanted;
+  if (openTabs().some(([key]) => key === wanted)) practice().tab = wanted;
+  if (!openTabs().some(([key]) => key === practice().tab)) practice().tab = 'cards';
   const tab = practice().tab;
   if (tab === 'learn') return renderLearn(page);
   if (tab === 'test') return renderTest(page);
+  if (tab === 'write') return renderWrite(page);
   return renderCards(page);
 }
 
 export function practiceKeys(event) {
-  if (app.route !== 'practice') return false;
+  if (isTyping(event)) return false;
   const state = practice();
-  const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName);
-  if (typing) return false;
 
   if (state.tab === 'cards') {
     const run = deckRun();
@@ -632,7 +670,7 @@ export function practiceKeys(event) {
 
 Object.assign(ACTIONS, {
   'practice-tab': (value) => {
-    practice().tab = TABS.some(([key]) => key === value) ? value : 'cards';
+    practice().tab = openTabs().some(([key]) => key === value) ? value : 'cards';
     history.replaceState(null, '', `#/practice?tab=${practice().tab}`);
     if (app.route !== 'practice') go('practice');
     else renderPractice();
@@ -645,75 +683,37 @@ Object.assign(ACTIONS, {
     if (face) {
       face.toggleAttribute('data-flipped', run.flipped);
       face.setAttribute('aria-label', run.flipped ? t('Show the word') : t('Show the meaning'));
-    } else renderCards($('#page-practice'));
+    } else renderCards(practicePage());
   },
-  'card-prev': () => {
-    const run = deckRun();
-    if (run.index === 0) return;
-    run.index--;
-    run.flipped = false;
-    renderCards($('#page-practice'));
-  },
-  'card-next': () => {
-    const run = deckRun();
-    if (run.index >= run.order.length - 1) return;
-    run.index++;
-    run.flipped = false;
-    renderCards($('#page-practice'));
-  },
-  'card-shuffle': () => {
-    const run = deckRun();
-    run.order = shuffle(run.order);
-    run.index = 0;
-    run.flipped = false;
-    run.verdicts = {};
-    run.history = [];
-    renderCards($('#page-practice'));
-  },
-  'sort-toggle': () => {
-    const run = deckRun();
-    run.sorting = !run.sorting;
-    run.flipped = false;
-    if (run.sorting) {
-      run.index = 0;
-      run.verdicts = {};
-      run.history = [];
-    } else run.index = Math.min(run.index, run.order.length - 1);
-    renderCards($('#page-practice'));
-  },
+  'card-prev': () => turnCard(-1),
+  'card-next': () => turnCard(1),
+  'card-shuffle': () => changeRun((run) => ({ ...unsorted(), order: shuffle(run.order) })),
+  'sort-toggle': () =>
+    changeRun((run) =>
+      run.sorting
+        ? { sorting: false, index: Math.min(run.index, run.order.length - 1) }
+        : { ...unsorted(), sorting: true },
+    ),
   'sort-no': () => verdict(false),
   'sort-yes': () => verdict(true),
   'sort-undo': () => undoVerdict(),
-  'sort-learning': () => {
-    const run = deckRun();
-    run.order = run.order.filter((id) => run.verdicts[id] === false);
-    run.index = 0;
-    run.verdicts = {};
-    run.history = [];
-    run.flipped = false;
-    renderCards($('#page-practice'));
-  },
+  'sort-learning': () =>
+    changeRun((run) => ({ ...unsorted(), order: run.order.filter((id) => run.verdicts[id] === false) })),
   'sort-restart': () => {
     practice().cards = null;
-    const run = deckRun();
-    run.sorting = true;
-    renderCards($('#page-practice'));
+    changeRun(() => ({ sorting: true }));
   },
   'learn-choose': (value) => learnChoose(value),
   'learn-continue': () => learnContinue(),
-  'learn-dunno': () => {
-    const run = learnRun();
-    const card = learnCard(run);
-    if (card) learnChoose('');
-  },
+  'learn-dunno': () => learnChoose(''),
   'learn-again': () => {
     practice().learn = null;
-    renderLearn($('#page-practice'));
+    renderLearn(practicePage());
   },
   'test-type': (kind) => {
     const cfg = practice().testConfig;
     cfg.types = cfg.types.includes(kind) ? cfg.types.filter((key) => key !== kind) : TYPES.filter((key) => key === kind || cfg.types.includes(key));
-    testSettings($('#page-practice'));
+    testSettings(practicePage());
   },
   'test-start': () => {
     const state = practice();
@@ -728,18 +728,18 @@ Object.assign(ACTIONS, {
       pool.length,
     );
     state.test = { questions, answers: {}, score: null };
-    renderTest($('#page-practice'));
+    renderTest(practicePage());
     $('#main')?.scrollTo?.({ top: 0 });
   },
   'test-tf': (value) => {
     const [n, truth] = value.split(':');
     setAnswer(Number(n), truth === 'true');
-    renderTest($('#page-practice'));
+    renderTest(practicePage());
   },
   'test-mc': (value) => {
     const at = value.indexOf(':');
     setAnswer(Number(value.slice(0, at)), value.slice(at + 1));
-    renderTest($('#page-practice'));
+    renderTest(practicePage());
   },
   'test-skip': (value) => {
     const run = practice().test;
@@ -747,7 +747,7 @@ Object.assign(ACTIONS, {
     if (!q) return;
     q.skipped = true;
     delete run.answers[q.n];
-    renderTest($('#page-practice'));
+    renderTest(practicePage());
   },
   'test-submit': () => submitTest(false),
   'test-force-submit': () => submitTest(true),
@@ -757,9 +757,13 @@ Object.assign(ACTIONS, {
     const first = run?.questions.find((q) => !isAnswered(q, run.answers[q.n]));
     if (first) $(`#q-${first.n}`)?.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' });
   },
+  'write-words': () => {
+    practice().write.words = wordsToWrite();
+    renderWrite(practicePage());
+  },
   'test-new': () => {
     practice().test = null;
-    renderTest($('#page-practice'));
+    renderTest(practicePage());
   },
 });
 
@@ -784,6 +788,7 @@ document.addEventListener('change', (event) => {
   state.cards = null;
   state.learn = null;
   state.test = null;
+  if (state.write && !state.write.draft && !state.write.done) state.write = null;
   renderPractice();
 });
 

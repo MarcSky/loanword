@@ -9,16 +9,12 @@ process.env.CLAUDE_PLUGIN_DATA = DATA;
 process.env.LOANWORD_NO_BUILD = '1';
 
 const {
-  BATCH_RECORDS,
   brief,
   buildBeforeServing,
   buildInBackground,
   runDetached,
   cardsSoFar,
-  chunk,
-  heldBy,
   objectsIn,
-  progressIn,
   locked,
   jsonArray,
   promptFor,
@@ -27,7 +23,6 @@ const {
   replyText,
   roleOf,
   effortFor,
-  running,
   STREAM_ARGS,
   ARGS,
   costOf,
@@ -36,17 +31,6 @@ const {
   triage,
 } = await import('./build.mjs');
 const { lockFile, paths, progressFile, writeJson } = await import('./store.mjs');
-
-test('the queue is split into batches, with the remainder kept', () => {
-  assert.deepEqual(chunk([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
-  assert.deepEqual(chunk([], 2), []);
-  assert.equal(chunk(Array.from({ length: 339 }, (_, i) => i), BATCH_RECORDS).length, 17);
-  assert.equal(
-    chunk(Array.from({ length: 339 }, (_, i) => i), BATCH_RECORDS).flat().length,
-    339,
-    'no record is dropped between batches',
-  );
-});
 
 test('the brief comes from the agent definition, without its frontmatter', () => {
   const text = brief();
@@ -368,8 +352,6 @@ test('a lock whose process is gone is not a build in progress', () => {
 
   writeFileSync(lockFile(target), 'not a pid');
   assert.equal(locked(target), false);
-  assert.equal(running(process.pid), true);
-  assert.equal(running(999999), false);
 });
 
 test('the model that writes the cards comes from the settings, with a fallback', () => {
@@ -387,27 +369,6 @@ test('the batch tells the lexicographer which categories this learner studies', 
   const bare = promptFor([{ text: 'x' }], { native: 'ru', target: 'es' });
   assert.match(bare, /CATEGORIES = engineering, process, collaboration, phrasing, connectors, everyday/);
   assert.match(brief(), /`everyday` — general vocabulary/, 'the three that never change stay in the brief');
-});
-
-test('a lock is held by a living process, whatever wrote it', () => {
-  const plain = joinPath(DATA, 'plain.lock');
-  const structured = joinPath(DATA, 'structured.lock');
-  const progress = joinPath(DATA, 'held.progress');
-
-  writeFileSync(plain, String(process.pid));
-  assert.equal(heldBy(plain), true, 'a build writes its pid as text');
-
-  writeJson(structured, { pid: process.pid });
-  assert.equal(heldBy(structured), true, 'the filing pass writes it as JSON');
-
-  writeJson(progress, { total: 5, done: 1 });
-  writeFileSync(structured, JSON.stringify({ pid: 999999 }));
-  assert.equal(heldBy(structured, progress), false, 'a dead pid releases the lock');
-  assert.equal(progressIn(progress), null, 'and takes its progress with it');
-  assert.equal(progressIn(joinPath(DATA, 'nothing.json')), null);
-
-  rmSync(plain, { force: true });
-  assert.equal(heldBy(plain), false, 'no lock, no build');
 });
 
 const usageFile = paths.usage;

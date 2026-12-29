@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { flag, isMain } from './cli.mjs';
 import { scriptLetters, trimToSentence } from './lang.mjs';
 import { anchorLevel, broken, keepContext, keepForm, keepIpa, keywordsIn, reasonsOf, vet } from './lexis.mjs';
 import { API_KEY, MAX_CHARS, RANGES, SESSION_LENGTHS, USAGE_WINDOWS, clampInt, intIn, textIn } from './limits.mjs';
@@ -23,42 +24,19 @@ import {
   CATEGORIES,
   CEFR_LEVELS,
   DATA,
-  PLUGIN_ROOT,
-  decksOnDisk,
-  failedFile,
+  LEARNED_STABILITY_DAYS,
+  audioPrefix,
   frequentWords,
   frontsFile,
   knownFile,
-  lockFile,
-  progressFile,
   paths,
   peekFile,
   queueFile,
-  resolveData,
-  audioPrefix,
   targetFiles,
-  wildFile,
 } from './store-paths.mjs';
 import * as db from './db.mjs';
 
-export {
-  CATEGORIES,
-  CEFR_LEVELS,
-  DATA,
-  PLUGIN_ROOT,
-  decksOnDisk,
-  failedFile,
-  frequentWords,
-  frontsFile,
-  knownFile,
-  lockFile,
-  progressFile,
-  paths,
-  peekFile,
-  queueFile,
-  resolveData,
-  wildFile,
-};
+export * from './store-paths.mjs';
 
 const LEGACY_DATA = join(homedir(), '.claude', 'plugins', 'data', 'loanword');
 
@@ -182,6 +160,7 @@ const STUDY_MODES = ['flashcards', 'learn'];
 const SPEECH_MODES = ['off', 'reveal', 'ask'];
 const PHONETICS = ['auto', 'off'];
 const PEEK_MODES = ['off', 'on'];
+const LEGACY_PEEK = ['hard', 'starred', 'mixed'];
 export const MODELS = ['haiku', 'sonnet', 'opus'];
 export const EXERCISES = ['flashcards', 'learn', 'cloze', 'type', 'reverse'];
 export { SESSION_LENGTHS };
@@ -195,33 +174,28 @@ const peekMode = (value) => {
   return LEGACY_PEEK.includes(value) ? 'on' : undefined;
 };
 
-const LEGACY_PEEK = ['hard', 'starred', 'mixed'];
-
 const peekEveryFrom = (value) => clampInt(value, RANGES.peekEvery) ?? RANGES.peekEvery.fallback;
 
 function envConfig(env = process.env) {
   const limit = Number(env.CLAUDE_PLUGIN_OPTION_DAILY_LIMIT);
   const level = String(env.CLAUDE_PLUGIN_OPTION_LEVEL || '').toUpperCase();
+  const mode = String(env.CLAUDE_PLUGIN_OPTION_MODE || '').toLowerCase();
   return {
     native: (env.CLAUDE_PLUGIN_OPTION_NATIVE_LANG || 'es').toLowerCase().slice(0, 2),
     target: (env.CLAUDE_PLUGIN_OPTION_TARGET_LANG || 'en').toLowerCase().slice(0, 2),
     targets: [],
     paused: [],
-    mode: MODES.includes((env.CLAUDE_PLUGIN_OPTION_MODE || '').toLowerCase())
-      ? env.CLAUDE_PLUGIN_OPTION_MODE.toLowerCase()
-      : 'both',
+    mode: MODES.includes(mode) ? mode : 'both',
     dailyLimit: (limit > 0 && clampInt(limit, RANGES.dailyLimit)) || RANGES.dailyLimit.fallback,
     autoBuild: env.CLAUDE_PLUGIN_OPTION_AUTO_BUILD === 'true',
     level: CEFR_LEVELS.includes(level) ? level : '',
     theme: 'system',
     studyMode: 'flashcards',
-
     field: '',
-  categories: [],
-  model: 'sonnet',
-  uiLang: '',
+    categories: [],
+    model: 'sonnet',
+    uiLang: '',
     sessionMinutes: 10,
-
     weeklyGoal: RANGES.weeklyGoal.fallback,
     showIntervals: true,
     speech: 'reveal',
@@ -232,7 +206,7 @@ function envConfig(env = process.env) {
     produce: true,
     phonetics: 'auto',
     apiKey: '',
-    exercises: ['flashcards', 'learn', 'cloze', 'type', 'reverse'],
+    exercises: [...EXERCISES],
   };
 }
 
@@ -266,32 +240,41 @@ const codeList = (value) => {
   ];
 };
 
+const oneOf = (allowed) => (value) => (allowed.includes(value) ? value : undefined);
+const within = (range) => (value) => intIn(value, range);
+const onOff = (value) => (typeof value === 'boolean' ? value : undefined);
+
+const uiLanguage = (value) => {
+  const code = typeof value === 'string' ? value.toLowerCase() : null;
+  return code === '' || LANG_CODE.test(code) ? code : undefined;
+};
+
 const SETTING_RULES = {
-  native: (v) => langCode(v),
-  target: (v) => langCode(v),
+  native: langCode,
+  target: langCode,
   targets: codeList,
   paused: codeList,
-  mode: (v) => (MODES.includes(v) ? v : undefined),
-  dailyLimit: (v) => intIn(v, RANGES.dailyLimit),
-  autoBuild: (v) => (typeof v === 'boolean' ? v : undefined),
-  model: (v) => (MODELS.includes(v) ? v : undefined),
-  categories: (v) => (Array.isArray(v) ? categoriesOf(v) : undefined),
-  field: (v) => (v === '' || knownField(v) ? v : undefined),
-  level: (v) => (v === '' || CEFR_LEVELS.includes(v) ? v : undefined),
-  theme: (v) => (THEMES.includes(v) ? v : undefined),
-  studyMode: (v) => (STUDY_MODES.includes(v) ? v : undefined),
-  uiLang: (v) => (v === '' || (typeof v === 'string' && LANG_CODE.test(String(v).toLowerCase())) ? String(v).toLowerCase() : undefined),
-  sessionMinutes: (v) => (SESSION_LENGTHS.includes(Number(v)) ? Number(v) : undefined),
-  weeklyGoal: (v) => intIn(v, RANGES.weeklyGoal),
-  showIntervals: (v) => (typeof v === 'boolean' ? v : undefined),
-  speech: (v) => (SPEECH_MODES.includes(v) ? v : undefined),
+  mode: oneOf(MODES),
+  dailyLimit: within(RANGES.dailyLimit),
+  autoBuild: onOff,
+  model: oneOf(MODELS),
+  categories: (value) => (Array.isArray(value) ? categoriesOf(value) : undefined),
+  field: (value) => (value === '' || knownField(value) ? value : undefined),
+  level: oneOf(['', ...CEFR_LEVELS]),
+  theme: oneOf(THEMES),
+  studyMode: oneOf(STUDY_MODES),
+  uiLang: uiLanguage,
+  sessionMinutes: (value) => oneOf(SESSION_LENGTHS)(Number(value)),
+  weeklyGoal: within(RANGES.weeklyGoal),
+  showIntervals: onOff,
+  speech: oneOf(SPEECH_MODES),
   peek: peekMode,
-  peekPick: (v) => (v === undefined || v === null ? undefined : parsePick(v)),
-  peekEvery: (v) => intIn(v, RANGES.peekEvery),
-  tickerEvery: (v) => intIn(v, RANGES.tickerEvery),
-  produce: (v) => (typeof v === 'boolean' ? v : undefined),
-  phonetics: (v) => (PHONETICS.includes(v) ? v : undefined),
-  exercises: (v) => stringList(v, EXERCISES),
+  peekPick: (value) => (value === undefined || value === null ? undefined : parsePick(value)),
+  peekEvery: within(RANGES.peekEvery),
+  tickerEvery: within(RANGES.tickerEvery),
+  produce: onOff,
+  phonetics: oneOf(PHONETICS),
+  exercises: (value) => stringList(value, EXERCISES),
   apiKey: apiKeyIn,
 };
 
@@ -331,7 +314,6 @@ export function captureTargets(cfg = config()) {
 
 const isPair = (pair) =>
   !!pair && LANG_CODE.test(String(pair.native)) && LANG_CODE.test(String(pair.target));
-
 
 export function fallbackPair() {
   const stored = readJson(paths.settings, {});
@@ -389,9 +371,7 @@ export function mirrorPluginConfig(cfg, file = claudeSettings()) {
   if (JSON.stringify(entry.options) === JSON.stringify(options)) return null;
 
   const next = { ...settings, pluginConfigs: { ...settings.pluginConfigs, [key]: { ...entry, options } } };
-  const temp = `${file}.${process.pid}.tmp`;
-  writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, { mode: statSync(file).mode & 0o777 });
-  renameSync(temp, file);
+  replaceFile(file, `${JSON.stringify(next, null, 2)}\n`, { mode: statSync(file).mode & 0o777 });
   return key;
 }
 
@@ -446,12 +426,7 @@ export async function readStdin() {
   return buffer;
 }
 
-export function countJsonl(file) {
-  if (!existsSync(file)) return 0;
-  let lines = 0;
-  for (const line of readFileSync(file, 'utf8').split('\n')) if (line.trim()) lines += 1;
-  return lines;
-}
+export const countJsonl = (file) => readLines(file).length;
 
 export function readJsonl(file) {
   if (!existsSync(file)) return [];
@@ -469,7 +444,6 @@ export function readJsonl(file) {
 
 export function appendJsonl(file, rows) {
   if (!rows.length) return;
-  ensureData();
   mkdirSync(dirname(file), { recursive: true });
   appendFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
 }
@@ -484,21 +458,16 @@ export function readJson(file, fallback) {
   }
 }
 
-export function writeJson(file, value) {
-  ensureData();
+function replaceFile(file, body, options) {
   mkdirSync(dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.tmp`;
-  writeFileSync(temp, JSON.stringify(value), { mode: 0o600 });
+  writeFileSync(temp, body, options);
   renameSync(temp, file);
 }
 
-export function writeLines(file, lines) {
-  ensureData();
-  mkdirSync(dirname(file), { recursive: true });
-  const temp = `${file}.${process.pid}.tmp`;
-  writeFileSync(temp, lines.length ? `${lines.join('\n')}\n` : '');
-  renameSync(temp, file);
-}
+export const writeJson = (file, value) => replaceFile(file, JSON.stringify(value), { mode: 0o600 });
+
+export const writeLines = (file, lines) => replaceFile(file, lines.length ? `${lines.join('\n')}\n` : '');
 
 export function readLines(file) {
   if (!existsSync(file)) return [];
@@ -540,13 +509,9 @@ export function facing(card) {
   return { ...card, front: card.back, back: card.front };
 }
 
-export function loadCards() {
-  return db.allLiveCards();
-}
+export const loadCards = db.allLiveCards;
 
-export function knownWords(target = config().target) {
-  return db.knownWordsOf(target);
-}
+export const knownWords = (target = config().target) => db.knownWordsOf(target);
 
 export function knownSnapshot(target) {
   return new Set(readLines(knownFile(target)).map((word) => word.toLowerCase()));
@@ -562,8 +527,7 @@ export function forgetTarget(target) {
 }
 
 export function saveKnownWords(target, words) {
-  const list = [...new Set([...words].filter((word) => typeof word === 'string' && word.trim()).map((word) => word.toLowerCase()))].sort();
-  db.tx(() => db.addKnownWords(target, list));
+  db.tx(() => db.addKnownWords(target, words));
   writeLines(knownFile(target), [...db.knownWordsOf(target)].sort());
 }
 
@@ -636,11 +600,6 @@ export function writeSnapshots(native, target, { force = false, now = Date.now()
 
 export const forgetSnapshots = () => snapshotAt.clear();
 
-export function cardsForPair(pair) {
-  return db.cardsOfDeck(db.deckId(pair.native, pair.target));
-}
-
-export const LEARNED_STABILITY_DAYS = 21;
 
 export const masteryOf = (entry) =>
   entry ? Math.max(0, Math.min(1, entry.stability / LEARNED_STABILITY_DAYS)) : 0;
@@ -648,20 +607,18 @@ export const masteryOf = (entry) =>
 export const isLearned = (entry) => masteryOf(entry) >= 1;
 
 export function bucketStats(keys, cards, state, keyOf) {
-  const at = (id) => (state instanceof Map ? state.get(id) : state[id]);
-  return keys.map((key) => {
-    const owned = cards.filter((card) => keyOf(card) === key);
-    const seen = owned.filter((card) => at(card.id));
-    return {
-      key,
-      total: owned.length,
-      seen: seen.length,
-      learned: seen.filter((card) => isLearned(at(card.id))).length,
-      mastery: owned.length
-        ? owned.reduce((sum, card) => sum + masteryOf(at(card.id)), 0) / owned.length
-        : 0,
-    };
-  });
+  const buckets = new Map(keys.map((key) => [key, { key, total: 0, seen: 0, learned: 0, mastery: 0 }]));
+  for (const card of cards) {
+    const bucket = buckets.get(keyOf(card));
+    if (!bucket) continue;
+    const entry = state.get(card.id);
+    bucket.total += 1;
+    if (entry) bucket.seen += 1;
+    if (isLearned(entry)) bucket.learned += 1;
+    bucket.mastery += masteryOf(entry);
+  }
+  for (const bucket of buckets.values()) if (bucket.total) bucket.mastery /= bucket.total;
+  return [...buckets.values()];
 }
 
 export function tildify(path) {
@@ -864,7 +821,7 @@ export const recordKey = (row) =>
 export function dropFromQueue(file, records) {
   const gone = new Set(records.map(recordKey));
   if (!existsSync(file)) return 0;
-  const lines = readFileSync(file, 'utf8').split('\n').filter((line) => line.trim());
+  const lines = readLines(file);
   const kept = lines.filter((line) => {
     try {
       return !gone.has(recordKey(JSON.parse(line)));
@@ -887,50 +844,39 @@ export function commit(newCards, options = {}) {
   const deck = db.deckId(pair.native, pair.target);
 
   const { stamped, ids, rewrites, dropped } = classifyCards(newCards, pair, deck, queue);
-  const nothing = { added: 0, rewritten: 0, dropped, queueCleared: 0, cards: [], target: pair.target };
-  if (!stamped.length && !rewrites.length && !batch) return nothing;
+  if (!stamped.length && !rewrites.length && !batch) {
+    return { added: 0, rewritten: 0, dropped, queueCleared: 0, cards: [], target: pair.target };
+  }
 
-  const added =
-    stamped.length || rewrites.length
-      ? db.tx(() => {
-          for (const { id, card } of rewrites) {
-            db.rewriteCard(id, {
-              front: card.front,
-              back: card.back,
-              example: card.example,
-              note: card.note,
-              keywords: card.keywords,
-              reading: card.reading,
-            });
-          }
-          return db.insertCards(stamped, ids);
-        })
-      : 0;
+  const added = db.tx(() => {
+    for (const { id, card } of rewrites) {
+      const { front, back, example, note, keywords, reading } = card;
+      db.rewriteCard(id, { front, back, example, note, keywords, reading });
+    }
+    return db.insertCards(stamped, ids);
+  });
 
   rememberWords(pair.target, queue, stamped);
   writeSnapshots(pair.native, pair.target, { force: true });
   if (batch) dropFromQueue(file, batch);
   else writeFileSync(file, '');
-  const queueCleared = queue.length;
 
   return {
     added,
     rewritten: rewrites.length,
     dropped,
-    queueCleared,
+    queueCleared: queue.length,
     cards: stamped,
     target: pair.target,
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   cli();
 }
 
 async function cli() {
-  const [command] = process.argv.slice(2);
-  const argv = process.argv.slice(2);
-  const flag = (name) => (argv.find((arg) => arg.startsWith(`--${name}=`)) || '').split('=')[1] || '';
+  const command = process.argv[2];
   if (command === 'adopt') {
     const adopted = adoptStranded(DATA, LEGACY_DATA);
     console.log(JSON.stringify({ data: DATA, from: LEGACY_DATA, adopted }, null, 2));

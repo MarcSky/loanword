@@ -123,6 +123,30 @@ test('a session closes with the totals of its own reviews', () => {
   assert.ok(row.ended_at);
 });
 
+test('a finished session names what it taught, what fought back, and nothing from another session', () => {
+  const own = db.deckId('fr', 'en');
+  const ids = ['hi00000001', 'hi00000002', 'hi00000003'];
+  db.insertCards(ids.map((id) => card(id, { deck_id: own, front: `front ${id}` })), ids);
+  for (const [id, stability] of [[ids[0], 30], [ids[1], 2], [ids[2], 40]]) {
+    db.saveState(id, own, { due: new Date(), stability, difficulty: 5, elapsed_days: 0, scheduled_days: 1, reps: 2, lapses: 0, state: 2 });
+  }
+  const session = db.openSession(own, 10, 3);
+  const answer = (index, rating, stability_before) =>
+    db.logReview({ card_id: ids[index], deck_id: own, session_id: session, rating, stability_before });
+  answer(0, 3, 12);
+  answer(1, 1, 3);
+  answer(1, 1, 3);
+  answer(2, 1, 35);
+  db.logReview({ card_id: ids[0], deck_id: own, session_id: db.openSession(own, 10, 1), rating: 1 });
+
+  const { learned, toughest, words } = db.sessionHighlights(session);
+  assert.deepEqual(learned, [`front ${ids[0]}`], 'only the card that crossed the line in this session');
+  assert.equal(toughest.front, `front ${ids[1]}`);
+  assert.equal(toughest.misses, 2);
+  assert.deepEqual(words, [`front ${ids[0]}`]);
+  assert.deepEqual(db.sessionHighlights(-1), { learned: [], toughest: undefined, words: [] });
+});
+
 test('junk hides the card, records the reason, and undo brings it back whole', () => {
   db.junkCard('bbbbbbbbbb', deck(), 'not useful', 'front-b');
   assert.equal(db.cardExists('bbbbbbbbbb'), false);

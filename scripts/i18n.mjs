@@ -3,6 +3,7 @@
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isMain } from './cli.mjs';
 import { PLUGIN_ROOT, readJson } from './store.mjs';
 import { CATEGORY, FIELDS } from './categories.mjs';
 
@@ -28,7 +29,7 @@ const INDIRECT = [
   'My messages', 'Claude’s replies', 'light', 'dark', 'system',
   'leave', 'next card', 'pick an answer', 'again', 'hard', 'good', 'easy', 'junk',
   'show the answer', 'check your answer',
-  'Analytics', 'Cloze', 'Type it', 'Reverse',
+  'Analytics', 'Write', 'Cloze', 'Type it', 'Reverse',
   '7 days', '30 days', '90 days', 'All time',
   'Recall on your own and grade yourself against FSRS.',
   'Four candidates from the same domain; the click is graded for you.',
@@ -106,7 +107,7 @@ export function audit(lang, all = keys()) {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   const [command, lang] = process.argv.slice(2);
 
   if (command === 'keys') {

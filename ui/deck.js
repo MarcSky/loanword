@@ -5,32 +5,42 @@ import {
   ago,
   api,
   app,
+  cardById,
   categoryChips,
   categoryKeys,
-  emptyState,
+  deckKey,
   dialogHead,
+  dropCard,
+  emptyState,
   esc,
-  groupByCategory,
+  hideToast,
   icon,
   languageName,
   levelChips,
   meta,
   modal,
-  meta as categoryMeta,
   pct,
+  refresh,
   registerScreen,
   relativeDay,
   render,
+  replaceCard,
+  segmented,
+  starButton,
+  switchButton,
   t,
   tintOf,
   tn,
   toast,
+  toastError,
+  undoToast,
   levelBlurb,
   langAttrs,
 } from './core.js';
 import { sayButton } from './speak.js';
 import { chapterKey, chapterOf, chaptersOf, titleOf, topicsIn } from './chapters.js';
 import { MAX_CHARS, RANGES } from './limits.js';
+import { startSession } from './study.js';
 import { piecesOf } from './words.js';
 
 const VIEWS = [
@@ -69,12 +79,6 @@ const levelPill = (card) =>
 const masteryMeter = (card) =>
   `<span class="meter" title="${esc(t('{n} mastered', { n: pct(card.mastery) }))}"><i style="width:${pct(card.mastery)}"></i></span>`;
 
-const starButton = (card) => `<button class="star" data-act="favorite" data-value="${card.id}"
-  aria-pressed="${!!card.isFavorite}"
-  aria-label="${esc(card.isFavorite ? t('Remove from favourites') : t('Add to favourites'))}">
-  ${icon(card.isFavorite ? 'star-fill' : 'star', 'icon-sm icon')}
-</button>`;
-
 const leechPill = (card) =>
   card.leech
     ? `<span class="level" data-leech title="${esc(t('Six lapses or more — ask for a fresh example'))}">${esc(t('leech'))}</span>`
@@ -98,6 +102,9 @@ const editButton = (card) => `<button class="star" data-act="edit-card" data-val
   aria-label="${esc(t('Edit {word}', { word: card.front }))}">
   ${icon('pencil-simple', 'icon-sm icon')}
 </button>`;
+
+const cardTools = (card) =>
+  `${starButton(card)}${sayButton(card)}${editButton(card)}${rewriteButton(card)}${deleteButton(card)}`;
 
 const deckTopics = () =>
   [...new Set(app.cards.map((card) => card.topic).filter(Boolean))].sort((one, other) => one.localeCompare(other));
@@ -155,7 +162,7 @@ function cardForm(card) {
 
 function renderCardEditor() {
   const box = $('#edit-body');
-  const card = app.cards.find((entry) => entry.id === app.deck.editing);
+  const card = cardById(app.deck.editing);
   if (!box) return;
   if (!card) return $('#edit').close();
   box.innerHTML = cardForm(card);
@@ -168,7 +175,7 @@ function wordRow(card) {
   return `<li class="row" style="${tintOf(card.category)}" data-act="card-open" data-value="${card.id}"
     role="button" tabindex="0" aria-label="${esc(card.front)}">
     <span class="row-actions">
-      ${starButton(card)}${sayButton(card)}${editButton(card)}${rewriteButton(card)}${deleteButton(card)}
+      ${cardTools(card)}
     </span>
     <span class="row-front" ${langAttrs(app.config.target)}>${esc(card.front)}${
       card.reading ? `<i class="reading-inline" lang="und" dir="ltr">${esc(card.reading)}</i>` : ''
@@ -181,7 +188,7 @@ function wordRow(card) {
   </li>`;
 }
 
-function topicList(cards) {
+export function wordList(cards) {
   const topics = topicsIn(cards);
   if (topics.length <= 1) return `<ul class="rows">${cards.map(wordRow).join('')}</ul>`;
   return topics
@@ -214,7 +221,7 @@ function topicChips(cards, active, action) {
 }
 
 function chapterPanel(chapter) {
-  const info = categoryMeta(chapter.category);
+  const info = meta(chapter.category);
   const ids = chapter.cards.map((card) => card.id).join(',');
   const open = !!app.deck.openAll;
   return `<details class="chapter" style="${tintOf(chapter.category)}" ${open ? 'open' : ''}>
@@ -246,7 +253,7 @@ function renderChapterDialog() {
   const box = $('#chapter-body');
   const chosen = app.chapter;
   if (!box || !chosen) return;
-  const info = categoryMeta(chosen.category);
+  const info = meta(chosen.category);
   box.innerHTML = `
     ${dialogHead(t('Rename this chapter'), 'chapter-close')}
     <p class="lede" style="font-size:.9375rem">${esc(
@@ -274,28 +281,36 @@ function chapterList(cards) {
   return chaptersOf(cards, { order: categoryKeys() }).map(chapterPanel).join('');
 }
 
-export function wordList(cards, { by = 'category' } = {}) {
-  if (by === 'topic') return topicList(cards);
-  const buckets = groupByCategory(cards);
-  const groups = categoryKeys()
-    .map((key) => ({ key, cards: buckets.get(key) || [] }))
-    .filter((group) => group.cards.length);
+const dueLabel = (card) => (card.isNew ? t('never seen') : card.isDue ? t('due now') : relativeDay(card.due));
 
-  if (groups.length <= 1) return `<ul class="rows">${cards.map(wordRow).join('')}</ul>`;
+const ROWS_AT_ONCE = 100;
+const ROWS_AHEAD = '1200px';
 
-  return groups
-    .map((group) => {
-      const info = categoryMeta(group.key);
-      return `<div class="group" style="${tintOf(group.key)}">
-        <h3 class="group-head">
-          <span class="group-icon">${icon(info.icon, 'icon-sm icon')}</span>
-          ${esc(info.label)}
-          <span class="group-count">${group.cards.length}</span>
-        </h3>
-        <ul class="rows">${group.cards.map(wordRow).join('')}</ul>
-      </div>`;
-    })
-    .join('');
+const list = { filters: '', cards: [], draw: null, shown: 0, observer: null };
+
+function firstRows(cards, draw) {
+  const { editing, editReturn, ...filters } = app.deck;
+  const asked = JSON.stringify([filters, app.config.target, app.config.native]);
+  if (asked !== list.filters) Object.assign(list, { filters: asked, shown: ROWS_AT_ONCE });
+  Object.assign(list, { cards, draw });
+  return cards.slice(0, list.shown).map(draw).join('');
+}
+
+function moreRows() {
+  const next = list.cards.slice(list.shown, list.shown + ROWS_AT_ONCE);
+  $('#page-deck [data-rows]').insertAdjacentHTML('beforeend', next.map(list.draw).join(''));
+  list.shown += ROWS_AT_ONCE;
+  watchListEnd();
+}
+
+function watchListEnd() {
+  list.observer?.disconnect();
+  if (app.deck.view === 'chapters' || list.shown >= list.cards.length) return;
+  list.observer = new IntersectionObserver((entries) => entries.some((entry) => entry.isIntersecting) && moreRows(), {
+    root: $('#main'),
+    rootMargin: ROWS_AHEAD,
+  });
+  list.observer.observe($('#deck-end'));
 }
 
 function wordTable(cards) {
@@ -327,34 +342,29 @@ function wordTable(cards) {
         .join('')}
       <th></th>
     </tr></thead>
-    <tbody>${sorted
-      .map((card) => {
-        const info = categoryMeta(card.category);
-        const status = card.isNew ? t('never seen') : card.isDue ? t('due now') : relativeDay(card.due);
-        return `<tr style="${tintOf(card.category)}">
-          <td class="tbl-badge"><span class="badge-icon" title="${esc(info.label)}">${icon(info.icon)}</span></td>
-          <td class="tbl-front" ${langAttrs(app.config.target)}>${esc(card.front)}${
-            card.reading ? `<i class="reading-inline" lang="und" dir="ltr">${esc(card.reading)}</i>` : ''
-          }</td>
-          <td class="tbl-back" ${langAttrs(app.config.native)}>${esc(card.back)}</td>
-          <td>${levelPill(card)}${leechPill(card)}</td>
-          <td class="tbl-meter">${masteryMeter(card)}<span class="n">${esc(pct(card.mastery))}</span></td>
-          <td class="tbl-when" ${card.isDue ? 'data-due' : ''}>${esc(status)}</td>
-          <td class="tbl-added">${addedOn(card)}</td>
-          <td class="tbl-actions"><span class="row-actions">${starButton(card)}${sayButton(card)}${editButton(card)}${rewriteButton(card)}${deleteButton(card)}</span></td>
-        </tr>`;
-      })
-      .join('')}</tbody>
+    <tbody data-rows>${firstRows(sorted, tableRow)}</tbody>
   </table></div>`;
 }
 
+function tableRow(card) {
+  const info = meta(card.category);
+  return `<tr style="${tintOf(card.category)}">
+    <td class="tbl-badge"><span class="badge-icon" title="${esc(info.label)}">${icon(info.icon)}</span></td>
+    <td class="tbl-front" ${langAttrs(app.config.target)}>${esc(card.front)}${
+      card.reading ? `<i class="reading-inline" lang="und" dir="ltr">${esc(card.reading)}</i>` : ''
+    }</td>
+    <td class="tbl-back" ${langAttrs(app.config.native)}>${esc(card.back)}</td>
+    <td>${levelPill(card)}${leechPill(card)}</td>
+    <td class="tbl-meter">${masteryMeter(card)}<span class="n">${esc(pct(card.mastery))}</span></td>
+    <td class="tbl-when" ${card.isDue ? 'data-due' : ''}>${esc(dueLabel(card))}</td>
+    <td class="tbl-added">${addedOn(card)}</td>
+    <td class="tbl-actions"><span class="row-actions">${cardTools(card)}</span></td>
+  </tr>`;
+}
+
 function wordCard(card) {
-  const info = categoryMeta(card.category);
-  const status = card.isNew
-    ? t('never seen')
-    : card.isDue
-      ? t('due now')
-      : t('next {when}', { when: relativeDay(card.due) });
+  const info = meta(card.category);
+  const status = card.isNew || card.isDue ? dueLabel(card) : t('next {when}', { when: dueLabel(card) });
   return `<article class="word" style="${tintOf(card.category)}">
     <div class="word-top">
       <span class="tag">${icon(info.icon)}${esc(info.label)}</span>
@@ -368,23 +378,16 @@ function wordCard(card) {
       ${masteryMeter(card)}
       <span>${esc(status)}</span>
       ${addedOn(card)}
-      ${starButton(card)}${sayButton(card)}
-      ${editButton(card)}
-      ${rewriteButton(card)}
-      ${deleteButton(card)}
+      ${cardTools(card)}
     </div>
   </article>`;
 }
 
 async function loadDuplicates() {
   if (app.duplicates) return;
-  app.duplicates = { groups: [], loading: true };
-  try {
-    const out = await api('/duplicates');
-    app.duplicates = { groups: out.groups || [], loading: false };
-  } catch {
-    app.duplicates = { groups: [], loading: false };
-  }
+  app.duplicates = { groups: [] };
+  const found = await api('/duplicates').catch(() => null);
+  app.duplicates = { groups: found?.groups || [] };
   if (app.route === 'deck') renderDeck();
 }
 
@@ -498,7 +501,7 @@ const pickButton = (card) =>
     : '';
 
 function cardCard(card) {
-  const info = categoryMeta(card.category);
+  const info = meta(card.category);
   const marked = app.picking && card.example ? marks(card) : [];
   const words = (card.keywords || []).filter(
     (word) => ![card.front, card.back].some((side) => String(side).toLowerCase() === String(word).toLowerCase()),
@@ -553,9 +556,7 @@ function cardCard(card) {
 
     <div class="card-facts">
       <div><span class="l">${esc(t('Mastery'))}</span><span class="v">${esc(pct(card.mastery))}</span></div>
-      <div><span class="l">${esc(t('Next'))}</span><span class="v">${esc(
-        card.isNew ? t('never seen') : card.isDue ? t('due now') : relativeDay(card.due),
-      )}</span></div>
+      <div><span class="l">${esc(t('Next'))}</span><span class="v">${esc(dueLabel(card))}</span></div>
       <div><span class="l">${esc(t('Reviews'))}</span><span class="v">${card.reps || 0}</span></div>
       <div><span class="l">${esc(t('Lapses'))}</span><span class="v">${card.lapses || 0}</span></div>
     </div>
@@ -579,19 +580,21 @@ function cardCard(card) {
 
 function renderCard() {
   const box = $('#card-body');
-  const card = app.opened && app.cards.find((entry) => entry.id === app.opened);
+  const card = cardById(app.opened);
   if (!box) return;
   if (!card) return $('#card').close();
   box.innerHTML = cardCard(card);
 }
 
+const filledDecks = () => app.pairs.filter((pair) => pair.total > 0);
+
 function renderExport() {
   const box = $('#export-body');
   const picked = app.export;
   if (!box || !picked) return;
-  const decks = (app.pairs || []).filter((pair) => pair.total > 0);
+  const decks = filledDecks();
   const cards = decks
-    .filter((pair) => picked.has(`${pair.native}>${pair.target}`))
+    .filter((pair) => picked.has(deckKey(pair)))
     .reduce((sum, pair) => sum + pair.total, 0);
 
   box.innerHTML = `
@@ -600,14 +603,13 @@ function renderExport() {
     <div class="sync-list">
       ${decks
         .map((pair) => {
-          const key = `${pair.native}>${pair.target}`;
+          const key = deckKey(pair);
           const pairName = t('{from} → {to}', {
             from: languageName(pair.native),
             to: languageName(pair.target),
           });
           return `<div class="sync-row">
-            <button class="switch" role="switch" data-act="export-toggle" data-value="${key}"
-              aria-checked="${picked.has(key)}" aria-label="${esc(pairName)}"></button>
+            ${switchButton(pairName, picked.has(key), `data-act="export-toggle" data-value="${key}"`)}
             <span class="code">${esc(pair.native)}<i>→</i>${esc(pair.target)}</span>
             <span class="sync-lang">${esc(pairName)}</span>
             <span class="sync-n">${esc(tn(pair.total, 'card', 'cards'))}</span>
@@ -629,6 +631,7 @@ function renderDeck() {
   const cards = deckCards();
   const { status, query } = app.deck;
   const fresh = cards.filter((card) => card.isNew).length;
+  const due = cards.filter((card) => card.isDue).length;
 
   $('#page-deck').innerHTML = `
     <div class="page-head deck-head">
@@ -662,20 +665,18 @@ function renderDeck() {
     </div>
 
     <div class="deck-bar">
-      <div class="segmented" role="group" aria-label="${esc(t('Filter by status'))}">
-        ${STATUSES.map(
-          ([key, label]) => `<button data-act="deck-status" data-value="${key}"
-            aria-pressed="${status === key}">${esc(t(label))}</button>`,
-        ).join('')}
-      </div>
-      <div class="segmented" role="group" aria-label="${esc(t('View'))}" style="margin-inline-start:auto">
-        ${VIEWS.map(
-          ({ mode, label, icon: ic }) => `<button data-act="deck-view" data-value="${mode}"
-              aria-pressed="${app.deck.view === mode}" title="${esc(t(label))}" aria-label="${esc(t(label))}">
-              ${icon(ic, 'icon-sm icon')}
-            </button>`,
-        ).join('')}
-      </div>
+      ${segmented(
+        t('Filter by status'),
+        'deck-status',
+        status,
+        STATUSES.map(([key, label]) => [key, esc(t(label))]),
+      )}
+      ${segmented(
+        t('View'),
+        'deck-view',
+        app.deck.view,
+        VIEWS.map(({ mode, label, icon: name }) => [mode, icon(name, 'icon-sm icon'), t(label)]),
+      )}
     </div>
 
     ${categoryChips(app.deck.category, 'deck-category')}
@@ -694,10 +695,10 @@ function renderDeck() {
             : ''
         }
         ${
-          cards.some((card) => card.isDue)
+          due
             ? `<button class="btn" data-act="start-filtered">
                 ${icon('play', 'icon-sm icon')} ${esc(t('Study these'))}
-                <span class="count">${cards.filter((card) => card.isDue).length}</span>
+                <span class="count">${due}</span>
               </button>`
             : ''
         }
@@ -707,7 +708,7 @@ function renderDeck() {
     ${
       cards.length
         ? app.deck.view === 'grid'
-          ? `<div class="deck-grid">${cards.map(wordCard).join('')}</div>`
+          ? `<div class="deck-grid" data-rows>${firstRows(cards, wordCard)}</div>`
           : app.deck.view === 'chapters'
             ? `<div class="chapters">${chapterList(cards)}</div>`
             : `<div class="panel panel-table">${wordTable(cards)}</div>`
@@ -720,24 +721,23 @@ function renderDeck() {
             body: t('Widen the filters.'),
             action: `<button class="btn" data-act="deck-reset">${icon('arrow-counter-clockwise', 'icon-sm icon')} ${esc(t('Reset filters'))}</button>`,
           })
-    }`;
+    }
+    <div id="deck-end"></div>`;
+  watchListEnd();
 
   const search = $('#deck-search');
   if (search && document.activeElement !== search) search.setSelectionRange(query.length, query.length);
 }
 
-async function removeCard(card) {
+async function removeCard(id) {
+  if (!cardById(id)) return;
   try {
-    await api('/delete', { id: card.id, reason: 'deleted from the deck' });
-    app.cards = app.cards.filter((other) => other.id !== card.id);
+    await api('/delete', { id, reason: 'deleted from the deck' });
+    dropCard(id);
     render();
-    toast(
-      t('Removed from your deck'),
-      'ok',
-      `<button class="undo" data-act="undo-junk" data-value="${card.id}">${esc(t('Undo'))}</button>`,
-    );
+    undoToast(t('Removed from your deck'), id);
   } catch (error) {
-    toast(error.message || t('Could not delete that card'), 'error');
+    toastError(error, t('Could not delete that card'));
   }
 }
 
@@ -773,17 +773,15 @@ Object.assign(ACTIONS, {
     try {
       const out = await api('/topic/rename', { category: chosen.category, from: chosen.topic, to });
       $('#chapter').close();
-      const { refresh } = await import('./core.js');
       await refresh();
       toast(t('{n} cards moved to “{topic}”', { n: out.moved, topic: titleOf(out.topic) }));
     } catch (error) {
-      toast(error.message || t('Could not save'), 'error');
+      toastError(error, t('Could not save'));
     }
   },
   'study-chapter': async (value) => {
     const include = String(value || '').split(',').filter(Boolean);
     if (!include.length) return;
-    const { startSession } = await import('./study.js');
     await startSession({ include });
   },
   'deck-level': (value) => {
@@ -821,16 +819,15 @@ Object.assign(ACTIONS, {
   },
   'edit-cancel': () => $('#edit').close(),
   export: () => {
-    const decks = (app.pairs || []).filter((pair) => pair.total > 0);
+    const decks = filledDecks();
     if (decks.length < 2) return (location.href = '/export.csv');
-    app.export = new Set(decks.map((pair) => `${pair.native}>${pair.target}`));
+    app.export = new Set(decks.map(deckKey));
     $('#export').showModal();
     renderExport();
   },
   'export-toggle': (value) => {
     if (!app.export) return;
-    if (app.export.has(value)) app.export.delete(value);
-    else app.export.add(value);
+    app.export.delete(value) || app.export.add(value);
     renderExport();
   },
   'export-close': () => $('#export').close(),
@@ -863,7 +860,7 @@ Object.assign(ACTIONS, {
     renderCard();
   },
   'pick-create': async () => {
-    const card = app.cards.find((entry) => entry.id === app.opened);
+    const card = cardById(app.opened);
     const words = card && card.example ? picked(marks(card)).map((mark) => mark.text) : [];
     if (!words.length || building) return;
     building = true;
@@ -873,7 +870,7 @@ Object.assign(ACTIONS, {
     } catch (error) {
       building = false;
       renderCard();
-      return toast(error.message || t('Could not build those cards'), 'error');
+      return toastError(error, t('Could not build those cards'));
     }
     building = false;
     for (const word of words) skipWords.add(word.toLowerCase());
@@ -883,10 +880,8 @@ Object.assign(ACTIONS, {
     toast(t('Building your cards'));
   },
   'card-drop': async (id) => {
-    const card = app.cards.find((entry) => entry.id === id);
-    if (!card) return;
     $('#card').close();
-    await removeCard(card);
+    await removeCard(id);
   },
   'twins-open': () => {
     $('#twins').showModal();
@@ -894,23 +889,16 @@ Object.assign(ACTIONS, {
   },
   'twins-close': () => $('#twins').close(),
   'twins-drop': async (id) => {
-    const groups = app.duplicates?.groups || [];
-    const card = groups.flatMap((group) => group.cards).find((entry) => entry.id === id);
-    if (!card) return;
     try {
       await api('/delete', { id, reason: 'duplicate' });
     } catch (error) {
-      return toast(error.message || t('Could not delete that card'), 'error');
+      return toastError(error, t('Could not delete that card'));
     }
-    app.cards = app.cards.filter((entry) => entry.id !== id);
+    dropCard(id);
     app.duplicates = null;
     await loadDuplicates();
     renderDuplicates();
-    toast(
-      t('Removed from your deck'),
-      'ok',
-      `<button class="undo" data-act="undo-junk" data-value="${id}">${esc(t('Undo'))} <kbd>u</kbd></button>`,
-    );
+    undoToast(t('Removed from your deck'), id);
   },
   'twins-sweep': async () => {
     const state = app.duplicates;
@@ -923,7 +911,7 @@ Object.assign(ACTIONS, {
     for (const card of again) {
       try {
         await api('/delete', { id: card.id, reason: 'duplicate' });
-        app.cards = app.cards.filter((entry) => entry.id !== card.id);
+        dropCard(card.id);
         gone += 1;
       } catch {}
     }
@@ -938,23 +926,19 @@ Object.assign(ACTIONS, {
     $('#export').close();
     location.href = `/export.csv?decks=${encodeURIComponent(picked.join(','))}`;
   },
-  discard: async (id) => {
-    const card = app.cards.find((entry) => entry.id === id);
-    if (card) await removeCard(card);
-  },
+  discard: removeCard,
   'undo-junk': async (id) => {
     try {
       await api('/restore', { id });
-      const { refresh, hideToast } = await import('./core.js');
       hideToast();
       await refresh();
       toast(t('Back in the deck'));
     } catch (error) {
-      toast(error.message || t('Could not undo that'), 'error');
+      toastError(error, t('Could not undo that'));
     }
   },
   favorite: async (id) => {
-    const card = app.cards.find((other) => other.id === id);
+    const card = cardById(id);
     if (!card) return;
     const on = !card.isFavorite;
     card.isFavorite = on;
@@ -964,7 +948,7 @@ Object.assign(ACTIONS, {
     } catch (error) {
       card.isFavorite = !on;
       render();
-      toast(error.message || t('Could not save that'), 'error');
+      toastError(error, t('Could not save that'));
     }
   },
   'rewrite-card': async (id) => {
@@ -972,11 +956,10 @@ Object.assign(ACTIONS, {
       await api('/rewrite', { id });
       toast(t('Asked for a fresh example — it lands with the next build'));
     } catch (error) {
-      toast(error.message || t('Could not ask for that'), 'error');
+      toastError(error, t('Could not ask for that'));
     }
   },
   'start-filtered': async () => {
-    const { startSession } = await import('./study.js');
     await startSession({ category: app.deck.category, level: app.deck.level, topic: app.deck.topic });
   },
 });
@@ -1006,20 +989,12 @@ document.addEventListener('submit', async (event) => {
   const data = Object.fromEntries(new FormData(form));
   try {
     const { card } = await api('/card', { id: form.dataset.value, ...data });
-    const index = app.cards.findIndex((entry) => entry.id === card.id);
-    if (index >= 0) {
-      app.cards[index] = {
-        ...app.cards[index],
-        ...card,
-        isFavorite: !!card.starred,
-        haystack: [card.front, card.back, card.example, ...(card.keywords || [])].join(' ').toLowerCase(),
-      };
-    }
+    replaceCard(card);
     $('#edit').close();
     render();
     toast(t('Saved'));
   } catch (error) {
-    toast(error.message || t('Could not save'), 'error');
+    toastError(error, t('Could not save'));
   }
 });
 
@@ -1035,7 +1010,7 @@ modal('edit', () => {
   app.deck.editing = null;
   const back = app.deck.editReturn;
   app.deck.editReturn = '';
-  if (back && app.cards.some((card) => card.id === back)) ACTIONS['card-open'](back);
+  if (cardById(back)) ACTIONS['card-open'](back);
 });
 
 modal('card', () => {

@@ -9,6 +9,7 @@ import {
   app,
   bindSwipe,
   cardById,
+  dropCard,
   emptyState,
   esc,
   flyCard,
@@ -25,27 +26,28 @@ import {
   registerScreen,
   ring,
   setTitle,
+  starButton,
   t,
   tintOf,
   tn,
   toast,
+  toastError,
+  undoToast,
 } from './core.js';
 
 import { MAX_CHARS } from './limits.js';
 import { checkTyped, ratingFor } from './answer.js';
-import { buildChoices as pickChoices, studyAction } from './quiz.js';
+import { REVEALING, buildChoices as pickChoices, studyAction } from './quiz.js';
 import { followUp, holdNewCards, progressAt, requeue, shouldHoldNewCards, shuffle } from './plan.js';
 import { canSpeak, speak } from './speak.js';
+import { newWriting, writingBlock } from './writing.js';
 
 const PREVENTED = new Set(['present-next', 'check', 'grade-result', 'grade-answer', 'reveal']);
 
 const FLIP_MS = 340;
 const UNDO_MS = 5000;
 
-const FLIPPING = new Set(['flashcards', 'reverse']);
-const SWIPEABLE = new Set(['flashcards', 'reverse']);
-
-export const JUNK_REASONS = [
+const JUNK_REASONS = [
   ['not-useful', 'Not worth learning'],
   ['already-known', 'I already know it'],
   ['too-rare', 'Too rare to bother'],
@@ -62,7 +64,7 @@ function currentCard() {
 }
 
 export function buildChoices(card) {
-  return pickChoices(card, app.cards, (list) => shuffle(list));
+  return pickChoices(card, app.cards, shuffle);
 }
 
 export async function startSession({ category = '', level = '', topic = '', minutes, exclude = [], include = [] } = {}) {
@@ -104,7 +106,7 @@ export async function startSession({ category = '', level = '', topic = '', minu
     lastJunk: 0,
     lastJunkId: '',
     summary: null,
-    produced: null,
+    writing: null,
     ending: false,
   };
   go('study');
@@ -231,7 +233,7 @@ function gradeButtons(session) {
   </div>`;
 }
 
-function presentBody(session, card) {
+function presentBody(card) {
   return {
     ask: `<div class="prompt" ${langAttrs(app.config.target)}>${esc(card.front)}</div>
       ${pronunciationRows(card)}
@@ -419,27 +421,11 @@ async function loadIntervals(session, id) {
 
 function produceBlock(session, summary) {
   if (!summary.produce) return '';
-  const done = session.produced;
-  if (done) {
-    return `<div class="produce">
-      <div class="l">${esc(t('One sentence of your own'))}</div>
-      <p class="lede" style="margin:6px 0 0">${esc(done.line)}</p>
-      ${
-        done.used?.length
-          ? `<p class="field-hint" style="margin:6px 0 0">${esc(t('Counted as practice: {words}', { words: done.used.join(', ') }))}</p>`
-          : ''
-      }
-    </div>`;
-  }
-  return `<form class="produce" data-produce>
-    <div class="l">${esc(t('One sentence of your own'))}</div>
-    <p class="field-hint" style="margin:4px 0 8px">${esc(
-      t('Use two of these: {words}', { words: summary.words.slice(0, 5).join(', ') }),
-    )}</p>
-    <textarea class="input" name="sentence" rows="2" maxlength="${MAX_CHARS.sentence}" ${langAttrs(app.config.target)}
-      aria-label="${esc(t('Your sentence'))}"></textarea>
-    <button class="btn" type="submit" style="margin-top:8px">${esc(t('Get one line back'))}</button>
-  </form>`;
+  session.writing ||= newWriting(summary.words.slice(0, 5), session.id);
+  return `<section class="produce">
+    <h2>${esc(t('One sentence of your own'))}</h2>
+    ${writingBlock('study', session.writing)}
+  </section>`;
 }
 
 function renderSummary(page, session) {
@@ -537,14 +523,14 @@ function renderStudy() {
   const mode = step.mode;
   const parts =
     mode === 'present'
-      ? presentBody(session, card)
+      ? presentBody(card)
       : mode === 'learn'
         ? learnBody(session, card)
         : mode === 'cloze' || mode === 'type'
           ? typedBody(session, card, mode)
           : flashcardBody(session, card, mode === 'reverse');
 
-  if (session.revealed && !session.intervals && (mode === 'flashcards' || mode === 'reverse')) {
+  if (session.revealed && !session.intervals && REVEALING.has(mode)) {
     loadIntervals(session, card.id);
   }
   if (mode === 'cloze' && session.cloze === undefined) {
@@ -562,11 +548,7 @@ function renderStudy() {
         <span class="known">${icon('check', 'icon-sm icon')}${session.known}</span>
         <span class="learning">${icon('arrow-counter-clockwise', 'icon-sm icon')}${session.learning}</span>
       </span>
-      <button class="star" data-act="favorite" data-value="${card.id}"
-        aria-pressed="${!!card.isFavorite}"
-        aria-label="${esc(card.isFavorite ? t('Remove from favourites') : t('Add to favourites'))}">
-        ${icon(card.isFavorite ? 'star-fill' : 'star', 'icon-sm icon')}
-      </button>
+      ${starButton(card)}
     </div>
     ${strip(session)}
 
@@ -590,7 +572,7 @@ function renderStudy() {
 
     <div class="keys">${keyHints(session, mode)}</div>`;
 
-  if (SWIPEABLE.has(mode) && session.revealed) bindSwipe(page.querySelector('.card-face'), grade);
+  if (REVEALING.has(mode) && session.revealed) bindSwipe(page.querySelector('.card-face'), grade);
 
   const input = $('#typed');
   if (input && !session.result) input.focus();
@@ -638,7 +620,7 @@ function advance(failed, follow = null) {
     if (session.queue.length < before) toast(t('Easing off the new words for now'));
   }
 
-  const step_ = () => {
+  const showNext = () => {
     session.index++;
     session.revealed = false;
     session.choices = null;
@@ -647,16 +629,15 @@ function advance(failed, follow = null) {
     session.result = null;
     session.intervals = null;
     session.cloze = undefined;
-    session.showSource = false;
     session.junking = false;
     session.asked = Date.now();
     renderStudy();
   };
 
-  if (reducedMotion()) return step_();
+  if (reducedMotion()) return showNext();
   page.classList.add('turning');
   setTimeout(() => {
-    step_();
+    showNext();
     page.classList.remove('turning');
   }, 160);
 }
@@ -664,7 +645,7 @@ function advance(failed, follow = null) {
 export async function grade(rating) {
   const session = app.session;
   const step = currentStep();
-  const card = step && cardById(step.id);
+  const card = currentCard();
   if (!session || !card || session.busy) return;
   session.busy = true;
   try {
@@ -685,7 +666,7 @@ export async function grade(rating) {
     card.due = result.due;
     card.mastery = result.mastery;
   } catch (error) {
-    toast(error.message || t('Could not save that grade'), 'error');
+    toastError(error, t('Could not save that grade'));
     session.busy = false;
     return;
   }
@@ -705,8 +686,7 @@ function choose(picked) {
 
 function check() {
   const session = app.session;
-  const step = currentStep();
-  const card = step && cardById(step.id);
+  const card = currentCard();
   if (!session || !card || session.result) return;
   const input = $('#typed');
   session.typed = input ? input.value : session.typed;
@@ -724,16 +704,12 @@ async function junk(reason) {
   session.busy = true;
   try {
     const out = await api('/delete', { id: card.id, reason });
-    app.cards = app.cards.filter((other) => other.id !== card.id);
+    dropCard(card.id);
     session.lastJunk = Date.now();
     session.lastJunkId = card.id;
-    toast(
-      out.rewrite ? t('Asked for a better card') : t('Removed from your deck'),
-      'ok',
-      `<button class="undo" data-act="undo-junk" data-value="${card.id}">${esc(t('Undo'))} <kbd>u</kbd></button>`,
-    );
+    undoToast(out.rewrite ? t('Asked for a better card') : t('Removed from your deck'), card.id, 'u');
   } catch (error) {
-    toast(error.message || t('Could not delete that card'), 'error');
+    toastError(error, t('Could not delete that card'));
   }
   session.busy = false;
   advance(false);
@@ -741,8 +717,6 @@ async function junk(reason) {
 
 export function studyKeys(event) {
   const session = app.session;
-  if (app.route !== 'study') return false;
-
   const step = session ? currentStep() : null;
   const decision = studyAction(event.key, {
     started: !!session,
@@ -762,64 +736,25 @@ export function studyKeys(event) {
   if (decision.act === 'none') return true;
   if (PREVENTED.has(decision.act)) event.preventDefault();
 
-  switch (decision.act) {
-    case 'pick-minutes':
-      ACTIONS['pick-minutes'](String(SESSION_LENGTHS[decision.value - 1]));
-      break;
-    case 'start-planned':
-      ACTIONS['start-planned'](String(app.config.sessionMinutes || 10));
-      break;
-    case 'undo-junk':
-      ACTIONS['undo-junk'](session.lastJunkId);
-      session.lastJunkId = '';
-      break;
-    case 'junk-cancel':
-      ACTIONS['junk-cancel']();
-      break;
-    case 'junk-reason':
-      junk(JUNK_REASONS[decision.value - 1][0]);
-      break;
-    case 'quit':
-      ACTIONS.quit();
-      break;
-    case 'more-minutes':
-      ACTIONS['more-minutes']();
-      break;
-    case 'done':
-      go('overview');
-      break;
-    case 'speak':
-      ACTIONS.speak(step?.id || '');
-      break;
-    case 'present-next':
-      ACTIONS['present-next']();
-      break;
-    case 'check':
-      check();
-      break;
-    case 'grade-result':
-      grade(session.result.rating);
-      break;
-    case 'grade-answer':
-      grade(session.answered.rating);
-      break;
-    case 'choose':
-      choose(session.choices[decision.value - 1]);
-      break;
-    case 'reveal':
-      ACTIONS.reveal();
-      break;
-    case 'grade':
-      ACTIONS.grade(String(decision.value));
-      break;
-    case 'junk-open':
-      ACTIONS['session-junk']();
-      break;
-    default:
-      return false;
-  }
+  const run = KEY_ACTIONS[decision.act] || ACTIONS[decision.act];
+  run(decision.value);
   return true;
 }
+
+const KEY_ACTIONS = {
+  'pick-minutes': (index) => ACTIONS['pick-minutes'](SESSION_LENGTHS[index - 1]),
+  'start-planned': () => ACTIONS['start-planned'](app.config.sessionMinutes || 10),
+  'undo-junk': () => {
+    ACTIONS['undo-junk'](app.session.lastJunkId);
+    app.session.lastJunkId = '';
+  },
+  'junk-reason': (index) => junk(JUNK_REASONS[index - 1][0]),
+  'junk-open': () => ACTIONS['session-junk'](),
+  done: () => go('overview'),
+  'grade-result': () => ACTIONS.next(),
+  'grade-answer': () => ACTIONS.next(),
+  choose: (index) => choose(app.session.choices[index - 1]),
+};
 
 Object.assign(ACTIONS, {
   start: (value) => startSession({ category: value || '' }),
@@ -838,9 +773,9 @@ Object.assign(ACTIONS, {
     const mode = currentStep()?.mode;
     session.revealed = true;
     const face = $('#page-study .card-face');
-    if (face && !reducedMotion() && FLIPPING.has(mode)) {
+    if (face && !reducedMotion() && REVEALING.has(mode)) {
       face.classList.add('flipping');
-      setTimeout(() => renderStudy(), FLIP_MS / 2);
+      setTimeout(renderStudy, FLIP_MS / 2);
       return;
     }
     renderStudy();
@@ -865,17 +800,13 @@ Object.assign(ACTIONS, {
     flyCard($('#page-study .card-face'), rating);
     grade(rating);
   },
-  choose: (value) => choose(value),
-  check: () => check(),
+  choose,
+  check,
   next: () => {
     const session = app.session;
     grade(session.result ? session.result.rating : session.answered.rating);
   },
-  'show-source': () => {
-    app.session.showSource = !app.session.showSource;
-    renderStudy();
-  },
-  'junk-reason': (value) => junk(value),
+  'junk-reason': junk,
   'junk-cancel': () => {
     app.session.junking = false;
     renderStudy();
@@ -892,29 +823,6 @@ Object.assign(ACTIONS, {
     app.session.junking = true;
     renderStudy();
   },
-});
-
-document.addEventListener('submit', async (event) => {
-  const form = event.target.closest('[data-produce]');
-  if (!form) return;
-  event.preventDefault();
-  const session = app.session;
-  const sentence = new FormData(form).get('sentence');
-  if (!session?.summary || !String(sentence || '').trim()) return;
-  const button = form.querySelector('button');
-  if (button) button.disabled = true;
-  try {
-    session.produced = await api('/produce', {
-      sessionId: session.id,
-      sentence: String(sentence),
-      words: session.summary.words || [],
-    });
-    renderStudy();
-    await refresh();
-  } catch (error) {
-    toast(error.message || t('Could not send that'), 'error');
-    if (button) button.disabled = false;
-  }
 });
 
 registerScreen('study', renderStudy);

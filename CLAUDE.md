@@ -13,10 +13,13 @@ scripts/       every .mjs, and its .test.mjs beside it
   store.mjs    settings, the queues, commit, the known-word and front snapshots
   capture.mjs  the UserPromptSubmit hook — fast, append-only, never opens the db
   build.mjs    one build per target language, run in parallel
+  cli.mjs      one reader for --flags, and the test for “this file was run directly”
+  job.mjs      a long job in batches: its lock, its progress file, its size
   clone.mjs    copies the concepts of one deck into another language
   session.mjs  the planner: warm-up, present-then-type, the flow channel
   languages.mjs the picker, re-exported from ui/languages.js
   lang.mjs     which script a text is in, and which of two languages
+  orthography.mjs the brief for a sentence the learner wrote, and the gate its corrections pass
   lexis.mjs    the gate every returned card passes: word counts, scripts, definitions, the met form, the context, the IPA
   level.mjs    the learner's level — Elo over graded reviews, re-exported from ui/level.js
   stem.mjs     one stem per word, Snowball where there is one, a four-letter prefix otherwise
@@ -34,6 +37,7 @@ scripts/       every .mjs, and its .test.mjs beside it
 ui/            the trainer: one page, vanilla JS, no build step
   languages.js, answer.js, quiz.js, plan.js, shell.js  pure logic, re-exported
                into scripts/ so the node tests reach it — one implementation, never two
+  writing.js   the write-a-sentence form and its lesson, shared by the summary and Practice
   icons.svg    generated Phosphor sprite, never edited by hand
   vendor/      Web Awesome drawer, tooltip, select — generated, never edited
   sw.js        the service worker that caches the shell and the vendored chunks

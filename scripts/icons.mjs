@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isMain } from './cli.mjs';
 import { PLUGIN_ROOT } from './store-paths.mjs';
 
 export const UI = join(PLUGIN_ROOT, 'ui');
@@ -183,7 +184,7 @@ export function used(dir = UI) {
   return out;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   writeFileSync(SPRITE, render());
   console.log(`${Object.keys(MAP).length} symbols → ui/icons.svg`);
 }

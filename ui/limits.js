@@ -19,6 +19,8 @@ export const MAX_CHARS = {
   context: 160,
   ipa: 80,
   failure: 160,
+  rule: 80,
+  lesson: 300,
   apiKey: 200,
 };
 

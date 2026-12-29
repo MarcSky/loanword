@@ -45,7 +45,7 @@ test('a number field never shows more than its range can hold', () => {
 test('every free-text control carries the cap the server cuts by', () => {
   const source = (name) => readFileSync(new URL(`../ui/${name}`, import.meta.url), 'utf8');
   assert.match(source('study.js'), /id="typed"[^>]*maxlength="\$\{MAX_CHARS\.context\}"/);
-  assert.match(source('study.js'), /name="sentence"[^>]*maxlength="\$\{MAX_CHARS\.sentence\}"/);
+  assert.match(source('writing.js'), /name="sentence"[^>]*maxlength="\$\{MAX_CHARS\.sentence\}"/);
   assert.match(source('practice.js'), /exam-written[^>]*maxlength="\$\{MAX_CHARS\.context\}"/);
   assert.match(source('deck.js'), /id="deck-search"[^>]*maxlength="\$\{MAX_CHARS\.field\}"/);
   assert.match(source('settings.js'), /id="apikey-input"[^>]*maxlength="\$\{MAX_CHARS\.apiKey\}"/);

@@ -8,7 +8,8 @@ allowed-tools: Bash, Read, Write
 # /loanword:start — the trainer
 
 One command: it serves the trainer and opens the browser itself. It exits by
-itself if the port is already serving a trainer.
+itself if the port is already serving a trainer, unless that one is an older
+version: then it takes its place.
 
 ```bash
 CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/scripts/serve.mjs"

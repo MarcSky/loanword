@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -76,6 +76,46 @@ test('`loanword stop` shuts the trainer down and frees the port', async () => {
   assert.match(await run(port, 'stop'), /stopped/);
   assert.equal(await exited(child, 5000), 0);
   assert.equal(await isListening(port), false, 'the port is released, not merely idle');
+});
+
+test('a newer trainer takes the port from an older one, and only from an older one', async () => {
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const occupy = async (settings) => {
+    const port = await freePort();
+    let stopped = false;
+    const old = createServer((req, res) => {
+      res.setHeader('connection', 'close');
+      res.end(JSON.stringify(req.url === '/settings' ? settings : { ok: true }));
+      if (req.url === '/stop') {
+        stopped = true;
+        setTimeout(() => old.close(), 300);
+      }
+    });
+    await new Promise((resolve) => old.listen(port, '127.0.0.1', resolve));
+    return { port, old, wasStopped: () => stopped };
+  };
+
+  for (const running of [undefined, '0.0.9']) {
+    const { port, wasStopped } = await occupy({ native: 'es', target: 'en', version: running });
+    const { child, ready } = start(port);
+    assert.match(await ready, new RegExp(`Loanword ${version.replaceAll('.', '\\.')}`));
+    assert.equal(wasStopped(), true);
+    const served = await (await fetch(`http://127.0.0.1:${port}/settings`)).json();
+    assert.equal(served.version, version, 'the updated plugin answers on the same port');
+    child.kill('SIGTERM');
+    await exited(child, 5000);
+  }
+
+  for (const settings of [
+    { native: 'es', target: 'en', version },
+    { native: 'es', target: 'en', version: '999.0.10' },
+    { hello: 'some other program' },
+  ]) {
+    const { port, old, wasStopped } = await occupy(settings);
+    assert.match(await run(port, '--no-open'), /already running/);
+    assert.equal(wasStopped(), false);
+    old.close();
+  }
 });
 
 test('stopping nothing says so instead of failing', async () => {

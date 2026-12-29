@@ -987,7 +987,7 @@ const ROUTES = {
       cards: due.map((card) => ({ ...card, isNew: !state.has(card.id) })),
     };
   },
-  'GET /settings': ({ cfg }) => publicConfig(cfg),
+  'GET /settings': ({ cfg }) => ({ ...publicConfig(cfg), version: VERSION }),
   'POST /settings': changeSettings,
   'GET /i18n': interfaceStrings,
 
@@ -1089,8 +1089,26 @@ server.requestTimeout = 30_000;
 server.headersTimeout = 10_000;
 server.keepAliveTimeout = 5_000;
 
-server.on('error', (err) => {
+let replacing = 0;
+
+async function replaceOlder() {
+  if (replacing) return replacing < 30;
+  const base = `http://127.0.0.1:${PORT}`;
+  const signal = AbortSignal.timeout(2000);
+  const running = await fetch(`${base}/settings`, { signal }).then((res) => (res.ok ? res.json() : null)).catch(() => null);
+  if (!running?.native || !running.target) return false;
+  if (VERSION.localeCompare(running.version || '', 'en', { numeric: true }) <= 0) return false;
+  console.log(`Replacing the older trainer with Loanword ${VERSION}…`);
+  const reply = await fetch(`${base}/stop`, { method: 'POST', signal }).catch(() => null);
+  return !!reply?.ok;
+}
+
+server.on('error', async (err) => {
   if (err.code === 'EADDRINUSE') {
+    if (await replaceOlder()) {
+      replacing += 1;
+      return setTimeout(() => server.listen(PORT, HOST), 100);
+    }
     console.log(`Loanword is already running at http://localhost:${PORT}`);
     process.exit(0);
   }

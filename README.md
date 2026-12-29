@@ -33,7 +33,7 @@ turns those words into flashcards, and schedules them with FSRS.
 **Open the trainer** — `localhost:4747`:
 
 - In Claude Code: **`/loanword:start`**
-- In a terminal: **`loanword`**
+- In a terminal: **`loanword`** — [set it up once](#the-loanword-command)
 
 ## How it works
 
@@ -201,9 +201,23 @@ queued as short sentences rather than split into words.
 
 ## The `loanword` command
 
+Installing the plugin does not put `loanword` on your PATH. Add this line to
+`~/.zshrc` or `~/.bashrc` once, then open a new terminal:
+
+```bash
+loanword() { node "$(printf '%s\n' ~/.claude/plugins/cache/loanword/loanword/*/ | sort -V | tail -1)scripts/serve.mjs" "$@"; }
 ```
-npm link                  # once, from the plugin folder; puts `loanword` on PATH
-```
+
+It always runs the newest installed version, so there is nothing to redo after a
+plugin update. If an older trainer is still open, the new one takes its place.
+
+**`command not found: loanword`, and it used to work?** You probably set it up
+with `npm link`. That link lives in the global folder of one Node install and
+points at one plugin folder, so reinstalling or switching Node, or updating the
+plugin, can break it. Add the line above instead; there is nothing to undo. Your
+deck is stored separately and is not affected.
+
+Working from a clone of this repository, `npm link` in its folder runs that copy.
 
 | Command | What it does |
 |---|---|

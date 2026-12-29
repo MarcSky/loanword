@@ -1,6 +1,6 @@
 {
   "name": "loanword",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Turn the words you actually needed today into flashcards, inside Claude Code.",
   "license": "MIT",
   "private": true,
